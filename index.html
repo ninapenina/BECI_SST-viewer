@@ -45,6 +45,7 @@
   const DATASET   = "dhw_5km";
   const WMS_URL   = "https://pae-paha.pacioos.hawaii.edu/thredds/wms/dhw_5km";  // used for the map images
   const NPESR_URL = "";    // optional: URL of your NPESR regions feature layer (must be publicly shared)
+  const USE_LATEST_TIME = true;   // true = ask for the newest date explicitly; false = let the server choose
 
   // One entry per variable. "min"/"max" set the map and legend color range.
   const PRODUCTS = [
@@ -55,49 +56,76 @@
   ];
   // -------------------------------
 
-  require(["esri/Map", "esri/views/MapView", "esri/layers/WMSLayer", "esri/layers/FeatureLayer",
-           "esri/widgets/LayerList", "esri/widgets/Legend", "esri/widgets/Expand"],
-  function (Map, MapView, WMSLayer, FeatureLayer, LayerList, Legend, Expand) {
+  // Ask ERDDAP for the newest time step in the dataset (one tiny request)
+  async function getLatestTime() {
+    if (!USE_LATEST_TIME) return null;
+    try {
+      const r = await fetch(`${ERDDAP}/griddap/${DATASET}.json?time%5B(last)%5D`);
+      const j = await r.json();
+      return j.table.rows[0][0];            // e.g. "2026-11-26T12:00:00Z"
+    } catch (e) {
+      console.warn("Could not read latest time; the server default will be used.", e);
+      return null;
+    }
+  }
+
+  require(["esri/Map", "esri/views/MapView", "esri/layers/WMSLayer", "esri/layers/GroupLayer",
+           "esri/layers/FeatureLayer", "esri/widgets/LayerList", "esri/widgets/Legend", "esri/widgets/Expand"],
+  async function (Map, MapView, WMSLayer, GroupLayer, FeatureLayer, LayerList, Legend, Expand) {
+
+    const latest = await getLatestTime();
 
     // ----- Build one WMS layer per product -----
-    const sstLayers = PRODUCTS.map(p => {
-      const layer = new WMSLayer({
+    PRODUCTS.forEach(p => {
+      const params = {
+        COLORSCALERANGE: `${p.min},${p.max}`,
+        NUMCOLORBANDS: "250",
+        ABOVEMAXCOLOR: "extend",
+        BELOWMINCOLOR: "extend"
+      };
+      if (latest) params.TIME = latest;      // newest day only
+      p.layer = new WMSLayer({
         title: p.title,
         url: WMS_URL,
         version: "1.3.0",
         sublayers: [{ name: p.variable }],
         opacity: 0.85,
         visible: p.visible,
+        useViewTime: false,                   // ignore any time slider, use the TIME above
         listMode: "hide-children",
         legendEnabled: false,
-        customParameters: {
-          COLORSCALERANGE: `${p.min},${p.max}`,
-          NUMCOLORBANDS: "250",
-          ABOVEMAXCOLOR: "extend",
-          BELOWMINCOLOR: "extend"
-        }
+        customParameters: params
       });
-      p.layer = layer;
-      return layer;
     });
 
-    const layers = [...sstLayers].reverse();   // so SST ends up on top of the stack
+    // Exclusive group: only one child layer can be visible at a time (shows radio buttons)
+    const group = new GroupLayer({
+      title: "Coral Reef Watch layers",
+      visibilityMode: "exclusive",
+      visible: true,
+      layers: [...PRODUCTS].reverse().map(p => p.layer)   // reversed so SST is listed first
+    });
+
+    const layers = [group];
     if (NPESR_URL) {
-      layers.push(new FeatureLayer({
-        title: "NPESR regions",
-        url: NPESR_URL,
-        popupEnabled: false
-      }));
+      layers.push(new FeatureLayer({ title: "NPESR regions", url: NPESR_URL, popupEnabled: false }));
     }
 
     const map = new Map({ basemap: "oceans", layers: layers });
     const view = new MapView({ container: "viewDiv", map: map, center: [-150, 50], zoom: 3 });
 
-    // ----- Layer list -----
-    new LayerList({ container: "layersDiv", view: view });
+    // ----- Layer list (group opened so the radio buttons show) -----
+    new LayerList({
+      container: "layersDiv",
+      view: view,
+      listItemCreatedFunction: (event) => {
+        if (event.item.layer === group) event.item.open = true;
+      }
+    });
 
     // ----- Custom legends (one block per product, shown only while its layer is on) -----
     const legendHost = document.getElementById("sstLegends");
+    const legendBlocks = [];
     PRODUCTS.forEach(p => {
       const barUrl = `${WMS_URL}?REQUEST=GetLegendGraphic&VERSION=1.3.0&LAYER=${p.variable}` +
         `&COLORBARONLY=true&PALETTE=default&NUMCOLORBANDS=250` +
@@ -105,7 +133,6 @@
       const ticks = [0, 1, 2, 3, 4].map(i => Number((p.max - i * (p.max - p.min) / 4).toFixed(1)));
       const block = document.createElement("div");
       block.className = "legendBlock";
-      block.style.display = p.visible ? "block" : "none";
       block.innerHTML = `
         <div class="legendTitle">${p.title} (${p.units})</div>
         <div class="legendRow">
@@ -117,8 +144,16 @@
         this.style.background = "linear-gradient(to top,#00008f,#0000ff,#00ffff,#ffff00,#ff0000,#800000)";
       };
       legendHost.appendChild(block);
-      p.layer.watch("visible", v => { block.style.display = v ? "block" : "none"; });
+      legendBlocks.push({ p, block });
     });
+
+    const isOn = p => group.visible && p.layer.visible;
+    function updateLegends() {
+      legendBlocks.forEach(({ p, block }) => { block.style.display = isOn(p) ? "block" : "none"; });
+    }
+    PRODUCTS.forEach(p => p.layer.watch("visible", updateLegends));
+    group.watch("visible", updateLegends);
+    updateLegends();
 
     if (NPESR_URL) new Legend({ container: "esriLegend", view: view });
 
@@ -143,9 +178,9 @@
     tabLayers.onclick = () => showTab(true);
     tabLegend.onclick = () => showTab(false);
 
-    // ----- Click: query ERDDAP for every visible product in one request -----
+    // ----- Click: query ERDDAP for the visible product(s) -----
     view.on("click", async (event) => {
-      const active = PRODUCTS.filter(p => p.layer.visible);
+      const active = PRODUCTS.filter(isOn);
       if (!active.length) return;
 
       const lat = event.mapPoint.latitude;
