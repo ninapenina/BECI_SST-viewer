@@ -8,60 +8,99 @@
   <script src="https://js.arcgis.com/4.31/"></script>
   <style>
     html, body, #viewDiv { margin: 0; padding: 0; height: 100%; width: 100%; }
+    #panel { width: 300px; max-height: 60vh; background: #fff; display: flex; flex-direction: column; }
+    #tabs { display: flex; border-bottom: 1px solid #ddd; }
+    #tabs button {
+      flex: 1; padding: 10px; border: 0; background: #f4f4f4; cursor: pointer;
+      font-size: 14px; border-bottom: 3px solid transparent;
+    }
+    #tabs button.active { background: #fff; border-bottom-color: #007ac2; font-weight: 600; }
+    #layersDiv, #legendDiv { overflow-y: auto; padding: 4px; }
   </style>
 </head>
 <body>
 <div id="viewDiv"></div>
+
+<div id="panel">
+  <div id="tabs">
+    <button id="tabLayers" class="active">Layer</button>
+    <button id="tabLegend">Legend</button>
+  </div>
+  <div id="layersDiv"></div>
+  <div id="legendDiv" style="display:none"></div>
+</div>
+
 <script>
   // ---------- SETTINGS ----------
-  const ERDDAP   = "https://pae-paha.pacioos.hawaii.edu/erddap";
-  const DATASET  = "dhw_5km";        // ERDDAP dataset ID
-  const VARIABLE = "CRW_SST";       // variable name in that dataset
+  const ERDDAP   = "https://pae-paha.pacioos.hawaii.edu/erddap";   // used for click values
+  const DATASET  = "dhw_5km";
+  const VARIABLE = "CRW_SST";
   const UNITS    = "°C";
+  const WMS_URL  = "https://pae-paha.pacioos.hawaii.edu/thredds/wms/dhw_5km";  // used for the map image
+  const NPESR_URL = "";   // optional: paste the URL of your NPESR regions feature layer here
   // -------------------------------
 
-  require(["esri/Map", "esri/views/MapView", "esri/layers/WMSLayer"],
-  function (Map, MapView, WMSLayer) {
+  require(["esri/Map", "esri/views/MapView", "esri/layers/WMSLayer", "esri/layers/FeatureLayer",
+           "esri/widgets/LayerList", "esri/widgets/Legend", "esri/widgets/Expand"],
+  function (Map, MapView, WMSLayer, FeatureLayer, LayerList, Legend, Expand) {
 
     const sst = new WMSLayer({
-  url: "https://pae-paha.pacioos.hawaii.edu/thredds/wms/dhw_5km",
-  version: "1.3.0",
-  sublayers: [{ name: "CRW_SST" }],
-  opacity: 0.85,
-  customParameters: {
-    COLORSCALERANGE: "-2,30",     // min,max in °C (adjust to taste)
-    NUMCOLORBANDS: "250",
-    ABOVEMAXCOLOR: "extend",
-    BELOWMINCOLOR: "extend"
-  }
-});
-
-    const map = new Map({ basemap: "oceans", layers: [sst] });
-    const view = new MapView({
-      container: "viewDiv",
-      map: map,
-      center: [-150, 50],
-      zoom: 3
+      title: "Sea Surface Temperature (SST)",
+      url: WMS_URL,
+      version: "1.3.0",
+      sublayers: [{ name: "CRW_SST" }],
+      opacity: 0.85,
+      customParameters: {
+        COLORSCALERANGE: "-2,30",
+        NUMCOLORBANDS: "250",
+        ABOVEMAXCOLOR: "extend",
+        BELOWMINCOLOR: "extend"
+      }
     });
 
-    const probe = new WMSLayer({ url: "https://pae-paha.pacioos.hawaii.edu/thredds/wms/dhw_5km" });
-probe.load()
-  .then(() => {
-    console.log("Sublayer names:", probe.allSublayers.map(s => s.name).join(" | "));
-    console.log("Supported WKIDs:", probe.spatialReferences);
-  })
-  .catch(e => console.error("Probe failed:", e));
+    const layers = [sst];
+    if (NPESR_URL) {
+      layers.push(new FeatureLayer({
+        title: "NPESR regions",
+        url: NPESR_URL,
+        popupEnabled: false      // so it doesn't compete with the SST click popup
+      }));
+    }
 
-view.whenLayerView(sst)
-  .then(() => console.log("SST layer view created"))
-  .catch(e => console.error("SST layer view error:", e));
+    const map = new Map({ basemap: "oceans", layers: layers });
+    const view = new MapView({ container: "viewDiv", map: map, center: [-150, 50], zoom: 3 });
 
+    // ----- Layer / Legend panel -----
+    new LayerList({ container: "layersDiv", view: view });
+    new Legend({ container: "legendDiv", view: view });   // lists visible layers only
+
+    view.ui.add(new Expand({
+      view: view,
+      content: document.getElementById("panel"),
+      expandIcon: "layers",
+      expanded: true
+    }), "top-right");
+
+    const tabLayers = document.getElementById("tabLayers");
+    const tabLegend = document.getElementById("tabLegend");
+    const layersDiv = document.getElementById("layersDiv");
+    const legendDiv = document.getElementById("legendDiv");
+    function showTab(layersOn) {
+      layersDiv.style.display = layersOn ? "block" : "none";
+      legendDiv.style.display = layersOn ? "none" : "block";
+      tabLayers.classList.toggle("active", layersOn);
+      tabLegend.classList.toggle("active", !layersOn);
+    }
+    tabLayers.onclick = () => showTab(true);
+    tabLegend.onclick = () => showTab(false);
+
+    // ----- Click to get temperature -----
     view.on("click", async (event) => {
+      if (!sst.visible) return;     // no popup if the SST layer is switched off
       const lat = event.mapPoint.latitude;
       let lon = event.mapPoint.longitude;
-      lon = ((lon + 180) % 360 + 360) % 360 - 180;   // wrap to -180..180
+      lon = ((lon + 180) % 360 + 360) % 360 - 180;
 
-      // "last" = most recent time step, so it updates daily on its own
       const url = `${ERDDAP}/griddap/${DATASET}.json?` +
                   `${VARIABLE}%5B(last)%5D%5B(${lat.toFixed(4)})%5D%5B(${lon.toFixed(4)})%5D`;
       try {
