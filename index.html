@@ -38,6 +38,18 @@
       zoom: 3
     });
 
+    const probe = new WMSLayer({ url: `${ERDDAP}/wms/${DATASET}/request` });
+probe.load()
+  .then(() => {
+    console.log("Sublayer names:", probe.allSublayers.map(s => s.name).join(" | "));
+    console.log("Supported WKIDs:", probe.spatialReferences);
+  })
+  .catch(e => console.error("Probe failed:", e));
+
+view.whenLayerView(sst)
+  .then(() => console.log("SST layer view created"))
+  .catch(e => console.error("SST layer view error:", e));
+
     view.on("click", async (event) => {
       const lat = event.mapPoint.latitude;
       let lon = event.mapPoint.longitude;
