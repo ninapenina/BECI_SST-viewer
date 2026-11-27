@@ -1,0 +1,67 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>SST Explorer</title>
+  <link rel="stylesheet" href="https://js.arcgis.com/4.31/esri/themes/light/main.css" />
+  <script src="https://js.arcgis.com/4.31/"></script>
+  <style>
+    html, body, #viewDiv { margin: 0; padding: 0; height: 100%; width: 100%; }
+  </style>
+</head>
+<body>
+<div id="viewDiv"></div>
+<script>
+  // ---------- SETTINGS ----------
+  const ERDDAP   = "https://coastwatch.pfeg.noaa.gov/erddap";
+  const DATASET  = "jplMURSST41";        // ERDDAP dataset ID
+  const VARIABLE = "analysed_sst";       // variable name in that dataset
+  const UNITS    = "°C";
+  // -------------------------------
+
+  require(["esri/Map", "esri/views/MapView", "esri/layers/WMSLayer"],
+  function (Map, MapView, WMSLayer) {
+
+    const sst = new WMSLayer({
+      url: `${ERDDAP}/wms/${DATASET}/request`,
+      version: "1.3.0",
+      sublayers: [{ name: `${DATASET}:${VARIABLE}` }],
+      opacity: 0.85
+    });
+
+    const map = new Map({ basemap: "oceans", layers: [sst] });
+    const view = new MapView({
+      container: "viewDiv",
+      map: map,
+      center: [-150, 50],
+      zoom: 3
+    });
+
+    view.on("click", async (event) => {
+      const lat = event.mapPoint.latitude;
+      let lon = event.mapPoint.longitude;
+      lon = ((lon + 180) % 360 + 360) % 360 - 180;   // wrap to -180..180
+
+      // "last" = most recent time step, so it updates daily on its own
+      const url = `${ERDDAP}/griddap/${DATASET}.json?` +
+                  `${VARIABLE}%5B(last)%5D%5B(${lat.toFixed(4)})%5D%5B(${lon.toFixed(4)})%5D`;
+      try {
+        const resp = await fetch(url);
+        if (!resp.ok) throw new Error("No data at this location");
+        const json = await resp.json();
+        const [time, , , value] = json.table.rows[0];
+        const text = value === null
+          ? "No data here (land, ice or cloud)."
+          : `<b>${value.toFixed(2)} ${UNITS}</b><br>${new Date(time).toUTCString().slice(0, 16)}`;
+        view.openPopup({ title: "Sea surface temperature", content: text, location: event.mapPoint });
+      } catch (err) {
+        view.openPopup({ title: "Sea surface temperature",
+                         content: "Could not retrieve a value for this location.",
+                         location: event.mapPoint });
+      }
+    });
+  });
+</script>
+</body>
+</html>
