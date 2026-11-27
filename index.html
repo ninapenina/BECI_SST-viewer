@@ -16,6 +16,12 @@
     }
     #tabs button.active { background: #fff; border-bottom-color: #007ac2; font-weight: 600; }
     #layersDiv, #legendDiv { overflow-y: auto; padding: 4px; }
+    .legendBlock { padding: 8px 12px; border-bottom: 1px solid #eee; }
+    .legendTitle { font-weight: 600; margin-bottom: 6px; font-size: 13px; }
+    .legendRow { display: flex; gap: 8px; }
+    .legendTicks { display: flex; flex-direction: column; justify-content: space-between; font-size: 12px; }
+    .popRow { margin: 2px 0; }
+    .popMeta { color: #555; font-size: 12px; margin-top: 6px; }
   </style>
 </head>
 <body>
@@ -28,7 +34,7 @@
   </div>
   <div id="layersDiv"></div>
   <div id="legendDiv" style="display:none">
-    <div id="sstLegend" style="padding:8px 12px"></div>
+    <div id="sstLegends"></div>
     <div id="esriLegend"></div>
   </div>
 </div>
@@ -37,40 +43,50 @@
   // ---------- SETTINGS ----------
   const ERDDAP    = "https://pae-paha.pacioos.hawaii.edu/erddap";   // used for click values
   const DATASET   = "dhw_5km";
-  const VARIABLE  = "CRW_SST";
-  const UNITS     = "°C";
-  const RANGE_MIN = -2;    // map and legend color range (°C)
-  const RANGE_MAX = 30;
-  const WMS_URL   = "https://pae-paha.pacioos.hawaii.edu/thredds/wms/dhw_5km";  // used for the map image
+  const WMS_URL   = "https://pae-paha.pacioos.hawaii.edu/thredds/wms/dhw_5km";  // used for the map images
   const NPESR_URL = "";    // optional: URL of your NPESR regions feature layer (must be publicly shared)
+
+  // One entry per variable. "min"/"max" set the map and legend color range.
+  const PRODUCTS = [
+    { id: "sst",  variable: "CRW_SST",        title: "Sea Surface Temperature (SST)", units: "°C",       min: -2, max: 30, visible: true  },
+    { id: "dhw",  variable: "CRW_DHW",        title: "Degree Heating Weeks (DHW)",    units: "°C-weeks", min: 0,  max: 20, visible: false },
+    { id: "hs",   variable: "CRW_HOTSPOT",    title: "Coral Bleaching HotSpot",       units: "°C",       min: 0,  max: 5,  visible: false },
+    { id: "ssta", variable: "CRW_SSTANOMALY", title: "SST Anomaly (SSTA)",            units: "°C",       min: -5, max: 5,  visible: false }
+  ];
   // -------------------------------
 
   require(["esri/Map", "esri/views/MapView", "esri/layers/WMSLayer", "esri/layers/FeatureLayer",
            "esri/widgets/LayerList", "esri/widgets/Legend", "esri/widgets/Expand"],
   function (Map, MapView, WMSLayer, FeatureLayer, LayerList, Legend, Expand) {
 
-    const sst = new WMSLayer({
-      title: "Sea Surface Temperature (SST)",
-      url: WMS_URL,
-      version: "1.3.0",
-      sublayers: [{ name: "CRW_SST" }],
-      opacity: 0.85,
-      listMode: "hide-children",     // hides the "Untitled layer" row
-      legendEnabled: false,          // we draw our own legend
-      customParameters: {
-        COLORSCALERANGE: `${RANGE_MIN},${RANGE_MAX}`,
-        NUMCOLORBANDS: "250",
-        ABOVEMAXCOLOR: "extend",
-        BELOWMINCOLOR: "extend"
-      }
+    // ----- Build one WMS layer per product -----
+    const sstLayers = PRODUCTS.map(p => {
+      const layer = new WMSLayer({
+        title: p.title,
+        url: WMS_URL,
+        version: "1.3.0",
+        sublayers: [{ name: p.variable }],
+        opacity: 0.85,
+        visible: p.visible,
+        listMode: "hide-children",
+        legendEnabled: false,
+        customParameters: {
+          COLORSCALERANGE: `${p.min},${p.max}`,
+          NUMCOLORBANDS: "250",
+          ABOVEMAXCOLOR: "extend",
+          BELOWMINCOLOR: "extend"
+        }
+      });
+      p.layer = layer;
+      return layer;
     });
 
-    const layers = [sst];
+    const layers = [...sstLayers].reverse();   // so SST ends up on top of the stack
     if (NPESR_URL) {
       layers.push(new FeatureLayer({
         title: "NPESR regions",
         url: NPESR_URL,
-        popupEnabled: false      // so it doesn't compete with the SST click popup
+        popupEnabled: false
       }));
     }
 
@@ -80,27 +96,30 @@
     // ----- Layer list -----
     new LayerList({ container: "layersDiv", view: view });
 
-    // ----- Custom SST legend -----
-    const sstLegend = document.getElementById("sstLegend");
-    const barUrl = `${WMS_URL}?REQUEST=GetLegendGraphic&VERSION=1.3.0&LAYER=CRW_SST` +
-      `&COLORBARONLY=true&PALETTE=default&NUMCOLORBANDS=250` +
-      `&COLORSCALERANGE=${RANGE_MIN},${RANGE_MAX}&WIDTH=24&HEIGHT=200`;
-    const ticks = [0, 1, 2, 3, 4].map(i => Math.round(RANGE_MAX - i * (RANGE_MAX - RANGE_MIN) / 4));
-    sstLegend.innerHTML = `
-      <div style="font-weight:600;margin-bottom:6px">Sea Surface Temperature (${UNITS})</div>
-      <div style="display:flex;gap:8px">
-        <img id="sstBar" src="${barUrl}" alt="SST color scale" style="width:24px;height:200px">
-        <div style="display:flex;flex-direction:column;justify-content:space-between;font-size:12px">
-          ${ticks.map(t => `<span>${t}</span>`).join("")}
-        </div>
-      </div>`;
-    document.getElementById("sstBar").onerror = function () {   // fallback if the server image fails
-      this.removeAttribute("src");
-      this.style.background = "linear-gradient(to top,#00008f,#0000ff,#00ffff,#ffff00,#ff0000,#800000)";
-    };
-    sst.watch("visible", v => { sstLegend.style.display = v ? "block" : "none"; });
+    // ----- Custom legends (one block per product, shown only while its layer is on) -----
+    const legendHost = document.getElementById("sstLegends");
+    PRODUCTS.forEach(p => {
+      const barUrl = `${WMS_URL}?REQUEST=GetLegendGraphic&VERSION=1.3.0&LAYER=${p.variable}` +
+        `&COLORBARONLY=true&PALETTE=default&NUMCOLORBANDS=250` +
+        `&COLORSCALERANGE=${p.min},${p.max}&WIDTH=24&HEIGHT=160`;
+      const ticks = [0, 1, 2, 3, 4].map(i => Number((p.max - i * (p.max - p.min) / 4).toFixed(1)));
+      const block = document.createElement("div");
+      block.className = "legendBlock";
+      block.style.display = p.visible ? "block" : "none";
+      block.innerHTML = `
+        <div class="legendTitle">${p.title} (${p.units})</div>
+        <div class="legendRow">
+          <img class="bar" src="${barUrl}" alt="${p.title} color scale" style="width:24px;height:160px">
+          <div class="legendTicks">${ticks.map(t => `<span>${t}</span>`).join("")}</div>
+        </div>`;
+      block.querySelector(".bar").onerror = function () {   // fallback if the server image fails
+        this.removeAttribute("src");
+        this.style.background = "linear-gradient(to top,#00008f,#0000ff,#00ffff,#ffff00,#ff0000,#800000)";
+      };
+      legendHost.appendChild(block);
+      p.layer.watch("visible", v => { block.style.display = v ? "block" : "none"; });
+    });
 
-    // Legend for the NPESR layer (only if you added its URL)
     if (NPESR_URL) new Legend({ container: "esriLegend", view: view });
 
     // ----- Panel in the top right with Layer / Legend tabs -----
@@ -124,28 +143,48 @@
     tabLayers.onclick = () => showTab(true);
     tabLegend.onclick = () => showTab(false);
 
-    // ----- Click to get temperature (from ERDDAP) -----
+    // ----- Click: query ERDDAP for every visible product in one request -----
     view.on("click", async (event) => {
-      if (!sst.visible) return;     // no popup if the SST layer is switched off
+      const active = PRODUCTS.filter(p => p.layer.visible);
+      if (!active.length) return;
+
       const lat = event.mapPoint.latitude;
       let lon = event.mapPoint.longitude;
       lon = ((lon + 180) % 360 + 360) % 360 - 180;
 
-      const url = `${ERDDAP}/griddap/${DATASET}.json?` +
-                  `${VARIABLE}%5B(last)%5D%5B(${lat.toFixed(4)})%5D%5B(${lon.toFixed(4)})%5D`;
+      const query = active.map(p =>
+        `${p.variable}%5B(last)%5D%5B(${lat.toFixed(4)})%5D%5B(${lon.toFixed(4)})%5D`).join(",");
+      const url = `${ERDDAP}/griddap/${DATASET}.json?${query}`;
+
       try {
         const resp = await fetch(url);
         if (!resp.ok) throw new Error("No data at this location");
         const json = await resp.json();
-        const [time, , , value] = json.table.rows[0];
-        const text = value === null
-          ? "No data here (land, ice or cloud)."
-          : `<b>${value.toFixed(2)} ${UNITS}</b><br>${new Date(time).toUTCString().slice(0, 16)}`;
-        view.openPopup({ title: "Sea surface temperature", content: text, location: event.mapPoint });
+        const cols = json.table.columnNames;
+        const row = json.table.rows[0];
+        const get = name => row[cols.indexOf(name)];
+
+        const lines = active.map(p => {
+          const v = get(p.variable);
+          const txt = (v === null || v === undefined) ? "No data" : `${Number(v).toFixed(2)} ${p.units}`;
+          return `<div class="popRow">${p.title}: <b>${txt}</b></div>`;
+        }).join("");
+
+        const cellLat = Number(get("latitude")).toFixed(3);
+        const cellLon = Number(get("longitude")).toFixed(3);
+        const when = new Date(get("time")).toUTCString().slice(0, 16);
+
+        view.openPopup({
+          title: active.length === 1 ? active[0].title : "Ocean conditions",
+          content: `${lines}<div class="popMeta">Lat: ${cellLat}° &nbsp; Lon: ${cellLon}°<br>Date: ${when}</div>`,
+          location: event.mapPoint
+        });
       } catch (err) {
-        view.openPopup({ title: "Sea surface temperature",
-                         content: "Could not retrieve a value for this location.",
-                         location: event.mapPoint });
+        view.openPopup({
+          title: "Ocean conditions",
+          content: "Could not retrieve values for this location.",
+          location: event.mapPoint
+        });
       }
     });
   });
