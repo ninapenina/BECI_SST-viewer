@@ -38,7 +38,7 @@
       zoom: 3
     });
 
-    const probe = new WMSLayer({ url: `${ERDDAP}/wms/${DATASET}/request` });
+    const probe = new WMSLayer({ url: "https://pae-paha.pacioos.hawaii.edu/thredds/wms/dhw_5km" });
 probe.load()
   .then(() => {
     console.log("Sublayer names:", probe.allSublayers.map(s => s.name).join(" | "));
