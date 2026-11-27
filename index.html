@@ -27,17 +27,22 @@
     <button id="tabLegend">Legend</button>
   </div>
   <div id="layersDiv"></div>
-  <div id="legendDiv" style="display:none"></div>
+  <div id="legendDiv" style="display:none">
+    <div id="sstLegend" style="padding:8px 12px"></div>
+    <div id="esriLegend"></div>
+  </div>
 </div>
 
 <script>
   // ---------- SETTINGS ----------
-  const ERDDAP   = "https://pae-paha.pacioos.hawaii.edu/erddap";   // used for click values
-  const DATASET  = "dhw_5km";
-  const VARIABLE = "CRW_SST";
-  const UNITS    = "°C";
-  const WMS_URL  = "https://pae-paha.pacioos.hawaii.edu/thredds/wms/dhw_5km";  // used for the map image
-  const NPESR_URL = "";   // optional: paste the URL of your NPESR regions feature layer here
+  const ERDDAP    = "https://pae-paha.pacioos.hawaii.edu/erddap";   // used for click values
+  const DATASET   = "dhw_5km";
+  const VARIABLE  = "CRW_SST";
+  const UNITS     = "°C";
+  const RANGE_MIN = -2;    // map and legend color range (°C)
+  const RANGE_MAX = 30;
+  const WMS_URL   = "https://pae-paha.pacioos.hawaii.edu/thredds/wms/dhw_5km";  // used for the map image
+  const NPESR_URL = "";    // optional: URL of your NPESR regions feature layer (must be publicly shared)
   // -------------------------------
 
   require(["esri/Map", "esri/views/MapView", "esri/layers/WMSLayer", "esri/layers/FeatureLayer",
@@ -50,8 +55,10 @@
       version: "1.3.0",
       sublayers: [{ name: "CRW_SST" }],
       opacity: 0.85,
+      listMode: "hide-children",     // hides the "Untitled layer" row
+      legendEnabled: false,          // we draw our own legend
       customParameters: {
-        COLORSCALERANGE: "-2,30",
+        COLORSCALERANGE: `${RANGE_MIN},${RANGE_MAX}`,
         NUMCOLORBANDS: "250",
         ABOVEMAXCOLOR: "extend",
         BELOWMINCOLOR: "extend"
@@ -70,10 +77,33 @@
     const map = new Map({ basemap: "oceans", layers: layers });
     const view = new MapView({ container: "viewDiv", map: map, center: [-150, 50], zoom: 3 });
 
-    // ----- Layer / Legend panel -----
+    // ----- Layer list -----
     new LayerList({ container: "layersDiv", view: view });
-    new Legend({ container: "legendDiv", view: view });   // lists visible layers only
 
+    // ----- Custom SST legend -----
+    const sstLegend = document.getElementById("sstLegend");
+    const barUrl = `${WMS_URL}?REQUEST=GetLegendGraphic&VERSION=1.3.0&LAYER=CRW_SST` +
+      `&COLORBARONLY=true&PALETTE=default&NUMCOLORBANDS=250` +
+      `&COLORSCALERANGE=${RANGE_MIN},${RANGE_MAX}&WIDTH=24&HEIGHT=200`;
+    const ticks = [0, 1, 2, 3, 4].map(i => Math.round(RANGE_MAX - i * (RANGE_MAX - RANGE_MIN) / 4));
+    sstLegend.innerHTML = `
+      <div style="font-weight:600;margin-bottom:6px">Sea Surface Temperature (${UNITS})</div>
+      <div style="display:flex;gap:8px">
+        <img id="sstBar" src="${barUrl}" alt="SST color scale" style="width:24px;height:200px">
+        <div style="display:flex;flex-direction:column;justify-content:space-between;font-size:12px">
+          ${ticks.map(t => `<span>${t}</span>`).join("")}
+        </div>
+      </div>`;
+    document.getElementById("sstBar").onerror = function () {   // fallback if the server image fails
+      this.removeAttribute("src");
+      this.style.background = "linear-gradient(to top,#00008f,#0000ff,#00ffff,#ffff00,#ff0000,#800000)";
+    };
+    sst.watch("visible", v => { sstLegend.style.display = v ? "block" : "none"; });
+
+    // Legend for the NPESR layer (only if you added its URL)
+    if (NPESR_URL) new Legend({ container: "esriLegend", view: view });
+
+    // ----- Panel in the top right with Layer / Legend tabs -----
     view.ui.add(new Expand({
       view: view,
       content: document.getElementById("panel"),
@@ -94,7 +124,7 @@
     tabLayers.onclick = () => showTab(true);
     tabLegend.onclick = () => showTab(false);
 
-    // ----- Click to get temperature -----
+    // ----- Click to get temperature (from ERDDAP) -----
     view.on("click", async (event) => {
       if (!sst.visible) return;     // no popup if the SST layer is switched off
       const lat = event.mapPoint.latitude;
