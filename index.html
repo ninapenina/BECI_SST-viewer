@@ -16,12 +16,14 @@
     }
     #tabs button.active { background: #fff; border-bottom-color: #007ac2; font-weight: 600; }
     #layersDiv, #legendDiv { overflow-y: auto; padding: 4px; }
+    #dateInfo { padding: 8px 12px; border-top: 1px solid #ddd; font-size: 13px; background: #fafafa; }
     .legendBlock { padding: 8px 12px; border-bottom: 1px solid #eee; }
     .legendTitle { font-weight: 600; margin-bottom: 6px; font-size: 13px; }
     .legendRow { display: flex; gap: 8px; }
     .legendTicks { display: flex; flex-direction: column; justify-content: space-between; font-size: 12px; }
     .popRow { margin: 2px 0; }
     .popMeta { color: #555; font-size: 12px; margin-top: 6px; }
+    .popWarn { color: #b00; font-size: 12px; margin-top: 6px; }
   </style>
 </head>
 <body>
@@ -37,6 +39,7 @@
     <div id="sstLegends"></div>
     <div id="esriLegend"></div>
   </div>
+  <div id="dateInfo">Data date: checking...</div>
 </div>
 
 <script>
@@ -45,32 +48,80 @@
   const DATASET   = "dhw_5km";
   const WMS_URL   = "https://pae-paha.pacioos.hawaii.edu/thredds/wms/dhw_5km";  // used for the map images
   const NPESR_URL = "";    // optional: URL of your NPESR regions feature layer (must be publicly shared)
-  const USE_LATEST_TIME = true;   // true = ask the server for the newest date explicitly (applied after the map loads)
+  const USE_LATEST_TIME = true;   // true = use the older of THREDDS's and ERDDAP's newest dates for map + popups
+  const LOOKUP_TIMEOUT_MS = 8000;
 
-  // One entry per variable. "min"/"max" set the map and legend color range.
+  // One entry per variable. "min"/"max" set the map and legend color range
+  // (these match the ranges suggested by the server's own metadata, except SSTA/SST which are noted below).
   const PRODUCTS = [
-    { id: "sst",  variable: "CRW_SST",        title: "Sea Surface Temperature (SST)", units: "°C",       min: -2, max: 30, visible: true  },
-    { id: "dhw",  variable: "CRW_DHW",        title: "Degree Heating Weeks (DHW)",    units: "°C-weeks", min: 0,  max: 20, visible: false },
-    { id: "hs",   variable: "CRW_HOTSPOT",    title: "Coral Bleaching HotSpot",       units: "°C",       min: 0,  max: 5,  visible: false },
+    { id: "sst",  variable: "CRW_SST",        title: "Sea Surface Temperature (SST)", units: "°C",       min: -2, max: 34, visible: true  },
+    { id: "dhw",  variable: "CRW_DHW",        title: "Degree Heating Weeks (DHW)",    units: "°C-weeks", min: 0,  max: 16, visible: false },
+    { id: "hs",   variable: "CRW_HOTSPOT",    title: "Coral Bleaching HotSpot",       units: "°C",       min: 0,  max: 1,  visible: false },
     { id: "ssta", variable: "CRW_SSTANOMALY", title: "SST Anomaly (SSTA)",            units: "°C",       min: -5, max: 5,  visible: false }
   ];
   // -------------------------------
 
-  console.log("SST viewer: script started");
+  let selectedMs = null;   // the single date (milliseconds, UTC) used for both the map and the popups
 
-  // Ask ERDDAP for the newest time step, giving up after 8 seconds
-  async function getLatestTime() {
+  function fetchWithTimeout(url, ms = LOOKUP_TIMEOUT_MS) {
     const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 8000);
+    const timer = setTimeout(() => ctrl.abort(), ms);
+    return fetch(url, { signal: ctrl.signal }).finally(() => clearTimeout(timer));
+  }
+
+  const isoNoMs = ms => new Date(ms).toISOString().replace(/\.\d{3}Z$/, "Z");
+  const dayText = ms => new Date(ms).toUTCString().slice(0, 16);
+
+  // Newest date ERDDAP has (milliseconds), or null
+  async function getErddapNewest() {
     try {
-      const r = await fetch(`${ERDDAP}/griddap/${DATASET}.json?time%5B(last)%5D`, { signal: ctrl.signal });
+      const r = await fetchWithTimeout(`${ERDDAP}/griddap/${DATASET}.json?time%5B(last)%5D`);
       const j = await r.json();
-      return j.table.rows[0][0];            // e.g. "2026-11-26T12:00:00Z"
+      const ms = Date.parse(j.table.rows[0][0]);
+      return isNaN(ms) ? null : ms;
     } catch (e) {
-      console.warn("Could not read latest time; the server default date will be used.", e);
+      console.warn("Could not read the ERDDAP time.", e);
       return null;
-    } finally {
-      clearTimeout(timer);
+    }
+  }
+
+  // THREDDS's list of available dates: { entries: [{str, ms}, ...], hasRange } or null
+  async function getThreddsTimes() {
+    try {
+      const r = await fetchWithTimeout(`${WMS_URL}?service=WMS&version=1.3.0&request=GetCapabilities`);
+      const xml = new DOMParser().parseFromString(await r.text(), "text/xml");
+      const dim = Array.from(xml.getElementsByTagName("Dimension"))
+                       .find(d => (d.getAttribute("name") || "").toLowerCase() === "time");
+      if (!dim) throw new Error("No time dimension found in the THREDDS capabilities");
+
+      const entries = [];
+      let hasRange = false;
+      dim.textContent.split(",").map(s => s.trim()).filter(Boolean).forEach(s => {
+        const parts = s.includes("/") ? s.split("/").slice(0, 2) : [s];
+        if (s.includes("/")) hasRange = true;
+        parts.forEach(x => {
+          const ms = Date.parse(x);
+          if (!isNaN(ms)) entries.push({ str: x, ms });
+        });
+      });
+      entries.sort((a, b) => a.ms - b.ms);
+      return entries.length ? { entries, hasRange } : null;
+    } catch (e) {
+      console.warn("Could not read the THREDDS time list.", e);
+      return null;
+    }
+  }
+
+  // Check that THREDDS will actually draw this date (a tiny test image)
+  async function threddsAccepts(timeStr) {
+    try {
+      const url = `${WMS_URL}?service=WMS&version=1.3.0&request=GetMap&layers=CRW_SST&styles=` +
+                  `&crs=EPSG:4326&bbox=-90,-180,90,180&width=4&height=2&format=image/png` +
+                  `&time=${encodeURIComponent(timeStr)}`;
+      const r = await fetchWithTimeout(url);
+      return r.ok;
+    } catch (e) {
+      return false;
     }
   }
 
@@ -78,7 +129,7 @@
            "esri/layers/FeatureLayer", "esri/widgets/LayerList", "esri/widgets/Legend", "esri/widgets/Expand"],
   function (Map, MapView, WMSLayer, GroupLayer, FeatureLayer, LayerList, Legend, Expand) {
 
-    console.log("SST viewer: building map");
+    const dateInfo = document.getElementById("dateInfo");
 
     function baseParams(p) {
       return {
@@ -137,7 +188,7 @@
       const barUrl = `${WMS_URL}?REQUEST=GetLegendGraphic&VERSION=1.3.0&LAYER=${p.variable}` +
         `&COLORBARONLY=true&PALETTE=default&NUMCOLORBANDS=250` +
         `&COLORSCALERANGE=${p.min},${p.max}&WIDTH=24&HEIGHT=160`;
-      const ticks = [0, 1, 2, 3, 4].map(i => Number((p.max - i * (p.max - p.min) / 4).toFixed(1)));
+      const ticks = [0, 1, 2, 3, 4].map(i => Number((p.max - i * (p.max - p.min) / 4).toFixed(2)));
       const block = document.createElement("div");
       block.className = "legendBlock";
       block.innerHTML = `
@@ -185,19 +236,60 @@
     tabLayers.onclick = () => showTab(true);
     tabLegend.onclick = () => showTab(false);
 
-    // ----- Apply the latest date AFTER the map is already showing -----
-    if (USE_LATEST_TIME) {
-      getLatestTime().then(latest => {
-        if (!latest) return;
-        console.log("SST viewer: latest time =", latest);
-        PRODUCTS.forEach(p => {
-          p.layer.customParameters = { ...baseParams(p), TIME: latest };
-          p.layer.refresh();
-        });
+    // ----- Choose ONE date (the older of THREDDS's and ERDDAP's newest) AFTER the map is showing -----
+    async function chooseDate() {
+      if (!USE_LATEST_TIME) {
+        dateInfo.textContent = "Data date: server default (not confirmed)";
+        return;
+      }
+      const [thredds, erddapNewest] = await Promise.all([getThreddsTimes(), getErddapNewest()]);
+
+      if (!thredds) {
+        // Without THREDDS's list we can't ask it for a specific date, so the map keeps the server default
+        console.warn("SST viewer: THREDDS dates unavailable; the map uses the server default date.");
+        dateInfo.textContent = "Data date: server default (could not be confirmed)";
+        return;
+      }
+
+      const threddsNewest = thredds.entries[thredds.entries.length - 1].ms;
+      const target = erddapNewest === null ? threddsNewest : Math.min(threddsNewest, erddapNewest);
+
+      let timeStr, usedMs;
+      if (thredds.hasRange) {
+        usedMs = target;                       // dates are given as a range, so send a plain ISO date
+        timeStr = isoNoMs(target);
+      } else {
+        // the newest THREDDS entry that is not later than the target date
+        const entry = [...thredds.entries].reverse().find(e => e.ms <= target) || thredds.entries[0];
+        usedMs = entry.ms;
+        timeStr = entry.str;
+      }
+
+      if (!(await threddsAccepts(timeStr))) {
+        console.warn("SST viewer: THREDDS rejected the time", timeStr, "; the map uses the server default date.");
+        dateInfo.textContent = "Data date: server default (could not be confirmed)";
+        return;
+      }
+
+      selectedMs = usedMs;
+      console.log("SST viewer: THREDDS newest =", new Date(threddsNewest).toISOString(),
+                  "| ERDDAP newest =", erddapNewest === null ? "unavailable" : new Date(erddapNewest).toISOString(),
+                  "| using", timeStr);
+      dateInfo.textContent = `Data date: ${dayText(selectedMs)}`;
+      PRODUCTS.forEach(p => {
+        p.layer.customParameters = { ...baseParams(p), TIME: timeStr };
+        p.layer.refresh();
       });
     }
+    chooseDate();
 
-    // ----- Click: query ERDDAP for the visible product(s) -----
+    // ----- Click: query ERDDAP for the visible product(s), for the same date as the map -----
+    function queryErddap(active, lat, lon, timeSel) {
+      const query = active.map(p =>
+        `${p.variable}%5B${timeSel}%5D%5B(${lat.toFixed(4)})%5D%5B(${lon.toFixed(4)})%5D`).join(",");
+      return fetch(`${ERDDAP}/griddap/${DATASET}.json?${query}`);
+    }
+
     view.on("click", async (event) => {
       const active = PRODUCTS.filter(isOn);
       if (!active.length) return;
@@ -206,13 +298,12 @@
       let lon = event.mapPoint.longitude;
       lon = ((lon + 180) % 360 + 360) % 360 - 180;
 
-      const query = active.map(p =>
-        `${p.variable}%5B(last)%5D%5B(${lat.toFixed(4)})%5D%5B(${lon.toFixed(4)})%5D`).join(",");
-      const url = `${ERDDAP}/griddap/${DATASET}.json?${query}`;
-
       try {
-        const resp = await fetch(url);
+        let resp = null;
+        if (selectedMs !== null) resp = await queryErddap(active, lat, lon, `(${isoNoMs(selectedMs)})`);
+        if (!resp || !resp.ok) resp = await queryErddap(active, lat, lon, "(last)");
         if (!resp.ok) throw new Error("No data at this location");
+
         const json = await resp.json();
         const cols = json.table.columnNames;
         const row = json.table.rows[0];
@@ -224,13 +315,21 @@
           return `<div class="popRow">${p.title}: <b>${txt}</b></div>`;
         }).join("");
 
+        const popupMs = Date.parse(get("time"));
         const cellLat = Number(get("latitude")).toFixed(3);
         const cellLon = Number(get("longitude")).toFixed(3);
-        const when = new Date(get("time")).toUTCString().slice(0, 16);
+
+        // Warn if the popup date and the map date might differ
+        let warn = "";
+        if (selectedMs === null) {
+          warn = `<div class="popWarn">The map's date could not be confirmed, so it may differ from this value's date.</div>`;
+        } else if (new Date(popupMs).toISOString().slice(0, 10) !== new Date(selectedMs).toISOString().slice(0, 10)) {
+          warn = `<div class="popWarn">Note: the map shows ${dayText(selectedMs)}, but this value is from ${dayText(popupMs)}.</div>`;
+        }
 
         view.openPopup({
           title: active.length === 1 ? active[0].title : "Ocean conditions",
-          content: `${lines}<div class="popMeta">Lat: ${cellLat}° &nbsp; Lon: ${cellLon}°<br>Date: ${when}</div>`,
+          content: `${lines}<div class="popMeta">Lat: ${cellLat}° &nbsp; Lon: ${cellLon}°<br>Data date: ${dayText(popupMs)}</div>${warn}`,
           location: event.mapPoint
         });
       } catch (err) {
