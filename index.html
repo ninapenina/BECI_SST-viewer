@@ -45,7 +45,7 @@
   const DATASET   = "dhw_5km";
   const WMS_URL   = "https://pae-paha.pacioos.hawaii.edu/thredds/wms/dhw_5km";  // used for the map images
   const NPESR_URL = "";    // optional: URL of your NPESR regions feature layer (must be publicly shared)
-  const USE_LATEST_TIME = true;   // true = ask for the newest date explicitly; false = let the server choose
+  const USE_LATEST_TIME = true;   // true = ask the server for the newest date explicitly (applied after the map loads)
 
   // One entry per variable. "min"/"max" set the map and legend color range.
   const PRODUCTS = [
@@ -56,34 +56,41 @@
   ];
   // -------------------------------
 
-  // Ask ERDDAP for the newest time step in the dataset (one tiny request)
+  console.log("SST viewer: script started");
+
+  // Ask ERDDAP for the newest time step, giving up after 8 seconds
   async function getLatestTime() {
-    if (!USE_LATEST_TIME) return null;
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 8000);
     try {
-      const r = await fetch(`${ERDDAP}/griddap/${DATASET}.json?time%5B(last)%5D`);
+      const r = await fetch(`${ERDDAP}/griddap/${DATASET}.json?time%5B(last)%5D`, { signal: ctrl.signal });
       const j = await r.json();
       return j.table.rows[0][0];            // e.g. "2026-11-26T12:00:00Z"
     } catch (e) {
-      console.warn("Could not read latest time; the server default will be used.", e);
+      console.warn("Could not read latest time; the server default date will be used.", e);
       return null;
+    } finally {
+      clearTimeout(timer);
     }
   }
 
   require(["esri/Map", "esri/views/MapView", "esri/layers/WMSLayer", "esri/layers/GroupLayer",
            "esri/layers/FeatureLayer", "esri/widgets/LayerList", "esri/widgets/Legend", "esri/widgets/Expand"],
-  async function (Map, MapView, WMSLayer, GroupLayer, FeatureLayer, LayerList, Legend, Expand) {
+  function (Map, MapView, WMSLayer, GroupLayer, FeatureLayer, LayerList, Legend, Expand) {
 
-    const latest = await getLatestTime();
+    console.log("SST viewer: building map");
 
-    // ----- Build one WMS layer per product -----
-    PRODUCTS.forEach(p => {
-      const params = {
+    function baseParams(p) {
+      return {
         COLORSCALERANGE: `${p.min},${p.max}`,
         NUMCOLORBANDS: "250",
         ABOVEMAXCOLOR: "extend",
         BELOWMINCOLOR: "extend"
       };
-      if (latest) params.TIME = latest;      // newest day only
+    }
+
+    // ----- Build one WMS layer per product (no waiting on the network) -----
+    PRODUCTS.forEach(p => {
       p.layer = new WMSLayer({
         title: p.title,
         url: WMS_URL,
@@ -91,10 +98,10 @@
         sublayers: [{ name: p.variable }],
         opacity: 0.85,
         visible: p.visible,
-        useViewTime: false,                   // ignore any time slider, use the TIME above
+        useViewTime: false,
         listMode: "hide-children",
         legendEnabled: false,
-        customParameters: params
+        customParameters: baseParams(p)
       });
     });
 
@@ -177,6 +184,18 @@
     }
     tabLayers.onclick = () => showTab(true);
     tabLegend.onclick = () => showTab(false);
+
+    // ----- Apply the latest date AFTER the map is already showing -----
+    if (USE_LATEST_TIME) {
+      getLatestTime().then(latest => {
+        if (!latest) return;
+        console.log("SST viewer: latest time =", latest);
+        PRODUCTS.forEach(p => {
+          p.layer.customParameters = { ...baseParams(p), TIME: latest };
+          p.layer.refresh();
+        });
+      });
+    }
 
     // ----- Click: query ERDDAP for the visible product(s) -----
     view.on("click", async (event) => {
