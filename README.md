@@ -10,4 +10,4 @@ Skirving, W; Marsh, B; De La Cour, J; Liu, G; Harris, A; Maturi, E; Geiger, E; E
 https://www.mdpi.com/2072-4292/12/23/3856 --- Free download from the publisher.
 
 CITATION:
-NOAA Coral Reef Watch. 2018, updated daily. NOAA Coral Reef Watch Version 3.1 Daily Global 5km Satellite Coral Bleaching Heat Stress Monitoring Products, Mar. 12, 2013-Mar. 11, 2014. College Park, Maryland, USA: NOAA Coral Reef Watch. Data set accessed 2026-11-11 at https://coralreefwatch.noaa.gov/product/5km/index.php 
+NOAA Coral Reef Watch. 2018, updated daily. NOAA Coral Reef Watch Version 3.1 Daily Global 5km Satellite Coral Bleaching Heat Stress Monitoring Products, 1985-2026. College Park, Maryland, USA: NOAA Coral Reef Watch. Data set accessed 2026-11-11 at https://coralreefwatch.noaa.gov/product/5km/index.php 
