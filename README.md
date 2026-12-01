@@ -1,3 +1,5 @@
+[December 1, 2026 EDIT: This project is currently IN DEVELOPMENT.]
+
 The map was created specifically to demo near-daily SST data on BECI's V2 Webmap. 
 It pulls data from the PacIOOS THREDDS Data Server. 
 
