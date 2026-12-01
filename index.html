@@ -10,335 +10,134 @@
     html, body, #viewDiv { margin: 0; padding: 0; height: 100%; width: 100%; }
     #panel { width: 300px; max-height: 60vh; background: #fff; display: flex; flex-direction: column; }
     #tabs { display: flex; border-bottom: 1px solid #ddd; }
-    #tabs button {
-      flex: 1; padding: 10px; border: 0; background: #f4f4f4; cursor: pointer;
-      font-size: 14px; border-bottom: 3px solid transparent;
-    }
+    #tabs button { flex: 1; padding: 10px; border: 0; background: #f4f4f4; cursor: pointer; font-size: 14px; border-bottom: 3px solid transparent; }
     #tabs button.active { background: #fff; border-bottom-color: #007ac2; font-weight: 600; }
     #layersDiv, #legendDiv { overflow-y: auto; padding: 4px; }
     #dateInfo { padding: 8px 12px; border-top: 1px solid #ddd; font-size: 13px; background: #fafafa; }
-    .legendBlock { padding: 8px 12px; border-bottom: 1px solid #eee; }
+    .legendBlock { padding: 8px 12px; }
     .legendTitle { font-weight: 600; margin-bottom: 6px; font-size: 13px; }
     .legendRow { display: flex; gap: 8px; }
-    .legendTicks { display: flex; flex-direction: column; justify-content: space-between; font-size: 12px; }
-    .popRow { margin: 2px 0; }
+    .bar { width: 24px; height: 160px; }
+    .ticks { display: flex; flex-direction: column; justify-content: space-between; font-size: 12px; }
     .popMeta { color: #555; font-size: 12px; margin-top: 6px; }
-    .popWarn { color: #b00; font-size: 12px; margin-top: 6px; }
   </style>
 </head>
 <body>
 <div id="viewDiv"></div>
-
 <div id="panel">
-  <div id="tabs">
-    <button id="tabLayers" class="active">Layer</button>
-    <button id="tabLegend">Legend</button>
-  </div>
+  <div id="tabs"><button id="tabLayers" class="active">Layer</button><button id="tabLegend">Legend</button></div>
   <div id="layersDiv"></div>
-  <div id="legendDiv" style="display:none">
-    <div id="sstLegends"></div>
-    <div id="esriLegend"></div>
-  </div>
-  <div id="dateInfo">Data date: checking...</div>
+  <div id="legendDiv" style="display:none"></div>
+  <div id="dateInfo">Loading...</div>
 </div>
 
 <script>
-  // ---------- SETTINGS ----------
-  const ERDDAP    = "https://pae-paha.pacioos.hawaii.edu/erddap";   // used for click values
-  const DATASET   = "dhw_5km";
-  const WMS_URL   = "https://pae-paha.pacioos.hawaii.edu/thredds/wms/dhw_5km";  // used for the map images
-  const NPESR_URL = "";    // optional: URL of your NPESR regions feature layer (must be publicly shared)
-  const USE_LATEST_TIME = true;   // true = use the older of THREDDS's and ERDDAP's newest dates for map + popups
-  const LOOKUP_TIMEOUT_MS = 8000;
+  const R = 6378137, grids = {};            // grids[id] = Int16Array, loaded when a layer is first shown
+  let meta;
 
-  // One entry per variable. "min"/"max" set the map and legend color range
-  // (these match the ranges suggested by the server's own metadata, except SSTA/SST which are noted below).
-  const PRODUCTS = [
-    { id: "sst",  variable: "CRW_SST",        title: "Sea Surface Temperature (SST)", units: "°C",       min: -2, max: 34, visible: true  },
-    { id: "dhw",  variable: "CRW_DHW",        title: "Degree Heating Weeks (DHW)",    units: "°C-weeks", min: 0,  max: 16, visible: false },
-    { id: "hs",   variable: "CRW_HOTSPOT",    title: "Coral Bleaching HotSpot",       units: "°C",       min: 0,  max: 1,  visible: false },
-    { id: "ssta", variable: "CRW_SSTANOMALY", title: "SST Anomaly (SSTA)",            units: "°C",       min: -5, max: 5,  visible: false }
-  ];
-  // -------------------------------
-
-  let selectedMs = null;   // the single date (milliseconds, UTC) used for both the map and the popups
-
-  function fetchWithTimeout(url, ms = LOOKUP_TIMEOUT_MS) {
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), ms);
-    return fetch(url, { signal: ctrl.signal }).finally(() => clearTimeout(timer));
+  async function loadGrid(id) {
+    if (grids[id]) return grids[id];
+    const res = await fetch(`data/${id}.bin.gz?v=${meta.date}`);
+    if (!res.ok) throw new Error("Could not load " + id);
+    const buf = await new Response(res.body.pipeThrough(new DecompressionStream("gzip"))).arrayBuffer();
+    return (grids[id] = new Int16Array(buf));
+  }
+  const hex = h => [1, 3, 5].map(i => parseInt(h.slice(i, i + 2), 16));
+  function colorAt(stops, t) {               // t in 0..1 -> [r,g,b]
+    const x = Math.min(Math.max(t, 0), 1) * (stops.length - 1), i = Math.min(Math.floor(x), stops.length - 2), f = x - i;
+    const a = hex(stops[i]), b = hex(stops[i + 1]);
+    return a.map((v, k) => Math.round(v + (b[k] - v) * f));
+  }
+  // grid cell for a lon/lat (degrees), or -1 if outside the grid
+  function cellIndex(lon, lat) {
+    const c = Math.floor((((lon % 360) + 360) % 360 - meta.lon0) / meta.step), r = Math.floor((meta.lat_top - lat) / meta.step);
+    return (c < 0 || c >= meta.cols || r < 0 || r >= meta.rows) ? -1 : r * meta.cols + c;
   }
 
-  const isoNoMs = ms => new Date(ms).toISOString().replace(/\.\d{3}Z$/, "Z");
-  const dayText = ms => new Date(ms).toUTCString().slice(0, 16);
+  require(["esri/Map", "esri/views/MapView", "esri/layers/BaseDynamicLayer", "esri/layers/GroupLayer",
+           "esri/widgets/LayerList", "esri/widgets/Expand"],
+  async function (Map, MapView, BaseDynamicLayer, GroupLayer, LayerList, Expand) {
+    try { meta = await (await fetch("data/meta.json?t=" + Date.now())).json(); }
+    catch (e) { document.getElementById("dateInfo").textContent = "Data not available yet."; return; }
 
-  // Newest date ERDDAP has (milliseconds), or null
-  async function getErddapNewest() {
-    try {
-      const r = await fetchWithTimeout(`${ERDDAP}/griddap/${DATASET}.json?time%5B(last)%5D`);
-      const j = await r.json();
-      const ms = Date.parse(j.table.rows[0][0]);
-      return isNaN(ms) ? null : ms;
-    } catch (e) {
-      console.warn("Could not read the ERDDAP time.", e);
-      return null;
-    }
-  }
-
-  // THREDDS's list of available dates: { entries: [{str, ms}, ...], hasRange } or null
-  async function getThreddsTimes() {
-    try {
-      const r = await fetchWithTimeout(`${WMS_URL}?service=WMS&version=1.3.0&request=GetCapabilities`);
-      const xml = new DOMParser().parseFromString(await r.text(), "text/xml");
-      const dim = Array.from(xml.getElementsByTagName("Dimension"))
-                       .find(d => (d.getAttribute("name") || "").toLowerCase() === "time");
-      if (!dim) throw new Error("No time dimension found in the THREDDS capabilities");
-
-      const entries = [];
-      let hasRange = false;
-      dim.textContent.split(",").map(s => s.trim()).filter(Boolean).forEach(s => {
-        const parts = s.includes("/") ? s.split("/").slice(0, 2) : [s];
-        if (s.includes("/")) hasRange = true;
-        parts.forEach(x => {
-          const ms = Date.parse(x);
-          if (!isNaN(ms)) entries.push({ str: x, ms });
-        });
-      });
-      entries.sort((a, b) => a.ms - b.ms);
-      return entries.length ? { entries, hasRange } : null;
-    } catch (e) {
-      console.warn("Could not read the THREDDS time list.", e);
-      return null;
-    }
-  }
-
-  // Check that THREDDS will actually draw this date (a tiny test image)
-  async function threddsAccepts(timeStr) {
-    try {
-      const url = `${WMS_URL}?service=WMS&version=1.3.0&request=GetMap&layers=CRW_SST&styles=` +
-                  `&crs=EPSG:4326&bbox=-90,-180,90,180&width=4&height=2&format=image/png` +
-                  `&time=${encodeURIComponent(timeStr)}`;
-      const r = await fetchWithTimeout(url);
-      return r.ok;
-    } catch (e) {
-      return false;
-    }
-  }
-
-  require(["esri/Map", "esri/views/MapView", "esri/layers/WMSLayer", "esri/layers/GroupLayer",
-           "esri/layers/FeatureLayer", "esri/widgets/LayerList", "esri/widgets/Legend", "esri/widgets/Expand"],
-  function (Map, MapView, WMSLayer, GroupLayer, FeatureLayer, LayerList, Legend, Expand) {
-
-    const dateInfo = document.getElementById("dateInfo");
-
-    function baseParams(p) {
-      return {
-        COLORSCALERANGE: `${p.min},${p.max}`,
-        NUMCOLORBANDS: "250",
-        ABOVEMAXCOLOR: "extend",
-        BELOWMINCOLOR: "extend"
-      };
-    }
-
-    // ----- Build one WMS layer per product (no waiting on the network) -----
-    PRODUCTS.forEach(p => {
-      p.layer = new WMSLayer({
-        title: p.title,
-        url: WMS_URL,
-        version: "1.3.0",
-        sublayers: [{ name: p.variable }],
-        opacity: 0.85,
-        visible: p.visible,
-        useViewTime: false,
-        listMode: "hide-children",
-        legendEnabled: false,
-        customParameters: baseParams(p)
-      });
-    });
-
-    // Exclusive group: only one child layer can be visible at a time (shows radio buttons)
-    const group = new GroupLayer({
-      title: "Coral Reef Watch layers",
-      visibilityMode: "exclusive",
-      visible: true,
-      layers: [...PRODUCTS].reverse().map(p => p.layer)   // reversed so SST is listed first
-    });
-
-    const layers = [group];
-    if (NPESR_URL) {
-      layers.push(new FeatureLayer({ title: "NPESR regions", url: NPESR_URL, popupEnabled: false }));
-    }
-
-    const map = new Map({ basemap: "oceans", layers: layers });
-    const view = new MapView({ container: "viewDiv", map: map, center: [-150, 50], zoom: 3 });
-
-    // ----- Layer list (group opened so the radio buttons show) -----
-    new LayerList({
-      container: "layersDiv",
-      view: view,
-      listItemCreatedFunction: (event) => {
-        if (event.item.layer === group) event.item.open = true;
-      }
-    });
-
-    // ----- Custom legends (one block per product, shown only while its layer is on) -----
-    const legendHost = document.getElementById("sstLegends");
-    const legendBlocks = [];
-    PRODUCTS.forEach(p => {
-      const barUrl = `${WMS_URL}?REQUEST=GetLegendGraphic&VERSION=1.3.0&LAYER=${p.variable}` +
-        `&COLORBARONLY=true&PALETTE=default&NUMCOLORBANDS=250` +
-        `&COLORSCALERANGE=${p.min},${p.max}&WIDTH=24&HEIGHT=160`;
-      const ticks = [0, 1, 2, 3, 4].map(i => Number((p.max - i * (p.max - p.min) / 4).toFixed(2)));
-      const block = document.createElement("div");
-      block.className = "legendBlock";
-      block.innerHTML = `
-        <div class="legendTitle">${p.title} (${p.units})</div>
-        <div class="legendRow">
-          <img class="bar" src="${barUrl}" alt="${p.title} color scale" style="width:24px;height:160px">
-          <div class="legendTicks">${ticks.map(t => `<span>${t}</span>`).join("")}</div>
-        </div>`;
-      block.querySelector(".bar").onerror = function () {   // fallback if the server image fails
-        this.removeAttribute("src");
-        this.style.background = "linear-gradient(to top,#00008f,#0000ff,#00ffff,#ffff00,#ff0000,#800000)";
-      };
-      legendHost.appendChild(block);
-      legendBlocks.push({ p, block });
-    });
-
-    const isOn = p => group.visible && p.layer.visible;
-    function updateLegends() {
-      legendBlocks.forEach(({ p, block }) => { block.style.display = isOn(p) ? "block" : "none"; });
-    }
-    PRODUCTS.forEach(p => p.layer.watch("visible", updateLegends));
-    group.watch("visible", updateLegends);
-    updateLegends();
-
-    if (NPESR_URL) new Legend({ container: "esriLegend", view: view });
-
-    // ----- Panel in the top right with Layer / Legend tabs -----
-    view.ui.add(new Expand({
-      view: view,
-      content: document.getElementById("panel"),
-      expandIcon: "layers",
-      expanded: true
-    }), "top-right");
-
-    const tabLayers = document.getElementById("tabLayers");
-    const tabLegend = document.getElementById("tabLegend");
-    const layersDiv = document.getElementById("layersDiv");
-    const legendDiv = document.getElementById("legendDiv");
-    function showTab(layersOn) {
-      layersDiv.style.display = layersOn ? "block" : "none";
-      legendDiv.style.display = layersOn ? "none" : "block";
-      tabLayers.classList.toggle("active", layersOn);
-      tabLegend.classList.toggle("active", !layersOn);
-    }
-    tabLayers.onclick = () => showTab(true);
-    tabLegend.onclick = () => showTab(false);
-
-    // ----- Choose ONE date (the older of THREDDS's and ERDDAP's newest) AFTER the map is showing -----
-    async function chooseDate() {
-      if (!USE_LATEST_TIME) {
-        dateInfo.textContent = "Data date: server default (not confirmed)";
-        return;
-      }
-      const [thredds, erddapNewest] = await Promise.all([getThreddsTimes(), getErddapNewest()]);
-
-      if (!thredds) {
-        // Without THREDDS's list we can't ask it for a specific date, so the map keeps the server default
-        console.warn("SST viewer: THREDDS dates unavailable; the map uses the server default date.");
-        dateInfo.textContent = "Data date: server default (could not be confirmed)";
-        return;
-      }
-
-      const threddsNewest = thredds.entries[thredds.entries.length - 1].ms;
-      const target = erddapNewest === null ? threddsNewest : Math.min(threddsNewest, erddapNewest);
-
-      let timeStr, usedMs;
-      if (thredds.hasRange) {
-        usedMs = target;                       // dates are given as a range, so send a plain ISO date
-        timeStr = isoNoMs(target);
-      } else {
-        // the newest THREDDS entry that is not later than the target date
-        const entry = [...thredds.entries].reverse().find(e => e.ms <= target) || thredds.entries[0];
-        usedMs = entry.ms;
-        timeStr = entry.str;
-      }
-
-      if (!(await threddsAccepts(timeStr))) {
-        console.warn("SST viewer: THREDDS rejected the time", timeStr, "; the map uses the server default date.");
-        dateInfo.textContent = "Data date: server default (could not be confirmed)";
-        return;
-      }
-
-      selectedMs = usedMs;
-      console.log("SST viewer: THREDDS newest =", new Date(threddsNewest).toISOString(),
-                  "| ERDDAP newest =", erddapNewest === null ? "unavailable" : new Date(erddapNewest).toISOString(),
-                  "| using", timeStr);
-      dateInfo.textContent = `Data date: ${dayText(selectedMs)}`;
-      PRODUCTS.forEach(p => {
-        p.layer.customParameters = { ...baseParams(p), TIME: timeStr };
-        p.layer.refresh();
-      });
-    }
-    chooseDate();
-
-    // ----- Click: query ERDDAP for the visible product(s), for the same date as the map -----
-    function queryErddap(active, lat, lon, timeSel) {
-      const query = active.map(p =>
-        `${p.variable}%5B${timeSel}%5D%5B(${lat.toFixed(4)})%5D%5B(${lon.toFixed(4)})%5D`).join(",");
-      return fetch(`${ERDDAP}/griddap/${DATASET}.json?${query}`);
-    }
-
-    view.on("click", async (event) => {
-      const active = PRODUCTS.filter(isOn);
-      if (!active.length) return;
-
-      const lat = event.mapPoint.latitude;
-      let lon = event.mapPoint.longitude;
-      lon = ((lon + 180) % 360 + 360) % 360 - 180;
-
-      try {
-        let resp = null;
-        if (selectedMs !== null) resp = await queryErddap(active, lat, lon, `(${isoNoMs(selectedMs)})`);
-        if (!resp || !resp.ok) resp = await queryErddap(active, lat, lon, "(last)");
-        if (!resp.ok) throw new Error("No data at this location");
-
-        const json = await resp.json();
-        const cols = json.table.columnNames;
-        const row = json.table.rows[0];
-        const get = name => row[cols.indexOf(name)];
-
-        const lines = active.map(p => {
-          const v = get(p.variable);
-          const txt = (v === null || v === undefined) ? "No data" : `${Number(v).toFixed(2)} ${p.units}`;
-          return `<div class="popRow">${p.title}: <b>${txt}</b></div>`;
-        }).join("");
-
-        const popupMs = Date.parse(get("time"));
-        const cellLat = Number(get("latitude")).toFixed(3);
-        const cellLon = Number(get("longitude")).toFixed(3);
-
-        // Warn if the popup date and the map date might differ
-        let warn = "";
-        if (selectedMs === null) {
-          warn = `<div class="popWarn">The map's date could not be confirmed, so it may differ from this value's date.</div>`;
-        } else if (new Date(popupMs).toISOString().slice(0, 10) !== new Date(selectedMs).toISOString().slice(0, 10)) {
-          warn = `<div class="popWarn">Note: the map shows ${dayText(selectedMs)}, but this value is from ${dayText(popupMs)}.</div>`;
+    // A layer that paints the stored grid for whatever part of the map is in view
+    const GridLayer = BaseDynamicLayer.createSubclass({
+      properties: { cfg: {}, lut: {}, grid: {} },
+      fetchImage(extent, width, height) {
+        const canvas = document.createElement("canvas"); canvas.width = width; canvas.height = height;
+        if (!this.grid) return Promise.resolve(canvas);
+        const img = new ImageData(width, height), px = new Uint32Array(img.data.buffer), g = this.grid, lut = this.lut;
+        const cols = new Int32Array(width), rows = new Int32Array(height);
+        for (let i = 0; i < width; i++) {
+          const lon = (extent.xmin + (i + 0.5) * (extent.xmax - extent.xmin) / width) / R * 180 / Math.PI;
+          cols[i] = Math.floor((((lon % 360) + 360) % 360 - meta.lon0) / meta.step);
         }
-
-        view.openPopup({
-          title: active.length === 1 ? active[0].title : "Ocean conditions",
-          content: `${lines}<div class="popMeta">Lat: ${cellLat}° &nbsp; Lon: ${cellLon}°<br>Data date: ${dayText(popupMs)}</div>${warn}`,
-          location: event.mapPoint
-        });
-      } catch (err) {
-        view.openPopup({
-          title: "Ocean conditions",
-          content: "Could not retrieve values for this location.",
-          location: event.mapPoint
-        });
+        for (let j = 0; j < height; j++) {
+          const y = extent.ymax - (j + 0.5) * (extent.ymax - extent.ymin) / height;
+          rows[j] = Math.floor((meta.lat_top - (2 * Math.atan(Math.exp(y / R)) - Math.PI / 2) * 180 / Math.PI) / meta.step);
+        }
+        const span = this.cfg.max - this.cfg.min;
+        for (let j = 0; j < height; j++) {
+          const r = rows[j]; if (r < 0 || r >= meta.rows) continue;
+          for (let i = 0; i < width; i++) {
+            const c = cols[i]; if (c < 0 || c >= meta.cols) continue;
+            const v = g[r * meta.cols + c]; if (v === meta.nodata) continue;
+            px[j * width + i] = lut[Math.min(255, Math.max(0, Math.round((v / meta.scale - this.cfg.min) / span * 255)))];
+          }
+        }
+        canvas.getContext("2d").putImageData(img, 0, 0);
+        return Promise.resolve(canvas);
       }
+    });
+
+    const layers = meta.layers.map((cfg, n) => {
+      const lut = new Uint32Array(256);
+      for (let k = 0; k < 256; k++) { const [r, g, b] = colorAt(cfg.stops, k / 255); lut[k] = (255 << 24) | (b << 16) | (g << 8) | r; }
+      const layer = new GridLayer({ title: cfg.title, opacity: 0.85, visible: n === 0, cfg, lut });
+      layer.show = async () => { layer.grid = await loadGrid(cfg.id); layer.refresh(); };
+      layer.watch("visible", v => { if (v) layer.show().catch(console.error); });
+      return layer;
+    });
+
+    const group = new GroupLayer({ title: "Coral Reef Watch layers", visibilityMode: "exclusive", layers: [...layers].reverse() });
+    const view = new MapView({ container: "viewDiv", map: new Map({ basemap: "oceans", layers: [group] }), center: [-170, 50], zoom: 3 });
+    new LayerList({ container: "layersDiv", view, listItemCreatedFunction: e => { if (e.item.layer === group) e.item.open = true; } });
+    layers[0].show().catch(console.error);
+
+    // legends (colour ramp built from the same colour stops the layers use)
+    const legendDiv = document.getElementById("legendDiv"), blocks = {};
+    meta.layers.forEach(cfg => {
+      const ticks = [0, 1, 2, 3, 4].map(i => +(cfg.max - i * (cfg.max - cfg.min) / 4).toFixed(1));
+      const d = document.createElement("div"); d.className = "legendBlock";
+      d.innerHTML = `<div class="legendTitle">${cfg.title} (${cfg.units})</div><div class="legendRow">
+        <div class="bar" style="background:linear-gradient(to top,${cfg.stops.join(",")})"></div>
+        <div class="ticks">${ticks.map(t => `<span>${t}</span>`).join("")}</div></div>`;
+      legendDiv.appendChild(d); blocks[cfg.id] = d;
+    });
+    const sync = () => layers.forEach(l => { blocks[l.cfg.id].style.display = group.visible && l.visible ? "block" : "none"; });
+    layers.forEach(l => l.watch("visible", sync)); group.watch("visible", sync); sync();
+    const when = new Date(meta.date + "T12:00:00Z").toUTCString().slice(0, 16);
+    document.getElementById("dateInfo").textContent = `Data date: ${when}`;
+
+    view.ui.add(new Expand({ view, content: document.getElementById("panel"), expandIcon: "layers", expanded: true }), "top-right");
+    const show = on => {
+      document.getElementById("layersDiv").style.display = on ? "block" : "none"; legendDiv.style.display = on ? "none" : "block";
+      document.getElementById("tabLayers").classList.toggle("active", on); document.getElementById("tabLegend").classList.toggle("active", !on);
+    };
+    document.getElementById("tabLayers").onclick = () => show(true);
+    document.getElementById("tabLegend").onclick = () => show(false);
+
+    // click: read the value straight from the same grid the map is drawn from
+    view.on("click", async event => {
+      const l = layers.find(x => group.visible && x.visible); if (!l) return;
+      const lat = event.mapPoint.latitude, lon = event.mapPoint.longitude;
+      const g = await loadGrid(l.cfg.id), idx = cellIndex(lon, lat), v = idx < 0 ? meta.nodata : g[idx];
+      const body = v === meta.nodata ? "No data here (land, ice, or outside the study area)."
+        : `<b>${(v / meta.scale).toFixed(2)} ${l.cfg.units}</b>`;
+      const cLat = idx < 0 ? lat : meta.lat_top - (Math.floor(idx / meta.cols) + 0.5) * meta.step;
+      let cLon = idx < 0 ? lon : meta.lon0 + ((idx % meta.cols) + 0.5) * meta.step; cLon = ((cLon + 180) % 360 + 360) % 360 - 180;
+      view.openPopup({ title: l.cfg.title, location: event.mapPoint,
+        content: `${body}<div class="popMeta">Lat: ${cLat.toFixed(3)}° &nbsp; Lon: ${cLon.toFixed(3)}°<br>Data date: ${when}</div>` });
     });
   });
 </script>
