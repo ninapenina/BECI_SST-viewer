@@ -1,0 +1,50 @@
+name: Daily SST update
+on:
+  schedule:
+    - cron: "30 18,22 * * *"   # UTC; CRW posts the previous day's data around midday US Eastern
+    - cron: "30 3 * * *"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Rebuild even if the date is unchanged (1 = yes)"
+        default: "0"
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+  actions: write
+concurrency:
+  group: pages
+  cancel-in-progress: false
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: pip install numpy netCDF4 pillow
+      - id: build
+        run: python build_data.py
+        env:
+          SITE_URL: https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}
+          FORCE: ${{ github.event.inputs.force }}
+      - if: steps.build.outputs.changed == 'true'
+        run: cp index.html site/index.html
+      - if: steps.build.outputs.changed == 'true'
+        uses: actions/configure-pages@v5
+      - if: steps.build.outputs.changed == 'true'
+        uses: actions/upload-pages-artifact@v3
+        with: { path: site }
+      - if: steps.build.outputs.changed == 'true'
+        id: deploy
+        uses: actions/deploy-pages@v4
+      - name: Keep the schedule from being paused (unverified)
+        continue-on-error: true
+        run: gh workflow enable daily-sst.yml
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
