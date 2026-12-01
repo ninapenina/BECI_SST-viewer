@@ -24,6 +24,7 @@
 </head>
 <body>
 <div id="viewDiv"></div>
+<div id="err" style="display:none;position:fixed;top:0;left:0;right:0;z-index:10;background:#fdecea;color:#a00;padding:8px 12px;font:14px sans-serif"></div>
 <div id="panel">
   <div id="tabs"><button id="tabLayers" class="active">Layer</button><button id="tabLegend">Legend</button></div>
   <div id="layersDiv"></div>
@@ -32,6 +33,10 @@
 </div>
 
 <script>
+  function fail(m) { const b = document.getElementById("err"); b.style.display = "block"; b.textContent = m; console.error(m); }
+  window.addEventListener("unhandledrejection", e => fail("Error: " + ((e.reason && e.reason.message) || e.reason)));
+  window.addEventListener("error", e => fail("Error: " + e.message));
+  console.log("SST viewer: script started");
   const R = 6378137, grids = {};            // grids[id] = Int16Array, loaded when a layer is first shown
   let meta;
 
@@ -58,7 +63,8 @@
            "esri/widgets/LayerList", "esri/widgets/Expand"],
   async function (Map, MapView, BaseDynamicLayer, GroupLayer, LayerList, Expand) {
     try { meta = await (await fetch("data/meta.json?t=" + Date.now())).json(); }
-    catch (e) { document.getElementById("dateInfo").textContent = "Data not available yet."; return; }
+    catch (e) { fail("Could not load data/meta.json (" + e + ")"); return; }
+    console.log("SST viewer: data date", meta.date);
 
     // A layer that paints the stored grid for whatever part of the map is in view
     const GridLayer = BaseDynamicLayer.createSubclass({
