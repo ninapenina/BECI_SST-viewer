@@ -3,6 +3,9 @@ on:
   schedule:
     - cron: "30 18,22 * * *"   # UTC; CRW posts the previous day's data around midday US Eastern
     - cron: "30 3 * * *"
+  push:                         # republish when the page or script changes
+    branches: [main]
+    paths: [index.html, build_data.py, NPac_MarineExtent.geojson]
   workflow_dispatch:
     inputs:
       force:
@@ -31,7 +34,7 @@ jobs:
         run: python build_data.py
         env:
           SITE_URL: https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}
-          FORCE: ${{ github.event.inputs.force }}
+          FORCE: ${{ github.event_name == 'push' && '1' || github.event.inputs.force }}
       - if: steps.build.outputs.changed == 'true'
         run: cp index.html site/index.html
       - if: steps.build.outputs.changed == 'true'
