@@ -1,15 +1,15 @@
 name: Daily SST update
 on:
-  schedule:
-    - cron: "30 18,22 * * *"   # UTC; CRW posts the previous day's data around midday US Eastern
+  schedule:                         # times are UTC; CRW posts the previous day's data around midday US Eastern
+    - cron: "30 18,22 * * *"
     - cron: "30 3 * * *"
-  push:                         # republish when the page or script changes
+  push:                             # republish when the page, script, library or study area changes
     branches: [main]
-    paths: [index.html, build_data.py, NPac_MarineExtent.geojson]
-  workflow_dispatch:
+    paths: [index.html, build_data.py, NPac_MarineExtent.geojson, "vendor/**"]
+  workflow_dispatch:                # the "Run workflow" button
     inputs:
       force:
-        description: "Rebuild even if the date is unchanged (1 = yes)"
+        description: "Rebuild even if the data date is unchanged (1 = yes)"
         default: "0"
 permissions:
   contents: read
@@ -22,6 +22,7 @@ concurrency:
 jobs:
   update:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     environment:
       name: github-pages
       url: ${{ steps.deploy.outputs.page_url }}
@@ -30,13 +31,13 @@ jobs:
       - uses: actions/setup-python@v5
         with: { python-version: "3.12" }
       - run: pip install numpy netCDF4 pillow
-      - id: build
+      - id: build                   # downloads the newest data; publishes nothing if it fails or the date is unchanged
         run: python build_data.py
         env:
           SITE_URL: https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}
           FORCE: ${{ github.event_name == 'push' && '1' || github.event.inputs.force }}
       - if: steps.build.outputs.changed == 'true'
-        run: cp index.html site/index.html
+        run: cp index.html site/index.html && cp -r vendor site/vendor
       - if: steps.build.outputs.changed == 'true'
         uses: actions/configure-pages@v5
       - if: steps.build.outputs.changed == 'true'
@@ -45,7 +46,7 @@ jobs:
       - if: steps.build.outputs.changed == 'true'
         id: deploy
         uses: actions/deploy-pages@v4
-      - name: Keep the schedule from being paused (unverified)
+      - name: Ask GitHub to keep the schedule active (unverified)
         continue-on-error: true
         run: gh workflow enable daily-sst.yml
         env:
