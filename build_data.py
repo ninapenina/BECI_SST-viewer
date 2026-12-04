@@ -1,4 +1,4 @@
-"""Daily Coral Reef Watch build.
+"""Daily Coral Reef Watch build (runs inside GitHub Actions, never in the browser).
 Fetches the newest day from ERDDAP (PacIOOS first, NOAA CoastWatch as backup), crops and masks it to the
 North Pacific polygon, and writes compact grids that the web page reads. Nothing here runs in the browser."""
 import gzip, json, math, os, sys, tempfile, time, urllib.request, datetime as dt
@@ -14,13 +14,13 @@ SITE_URL = os.environ.get("SITE_URL", "")
 STEP, SCALE, NODATA, MASK_BUFFER = 0.05, 100, -32768, 1
 
 LAYERS = [
-    dict(id="sst",  var="CRW_SST",        title="Sea Surface Temperature (SST)", units="°C",       min=-2, max=34,
+    dict(id="sst",  var="CRW_SST", valid=(-3, 45),        title="Sea Surface Temperature (SST)", units="°C",       min=-2, max=34,
          stops=["#30123b", "#4662d7", "#36aaf9", "#1ae4b6", "#72fe5e", "#c7ef34", "#faba39", "#f66b19", "#ca2a04", "#7a0403"]),
-    dict(id="dhw",  var="CRW_DHW",        title="Degree Heating Weeks (DHW)",    units="°C-weeks", min=0,  max=16,
+    dict(id="dhw",  var="CRW_DHW", valid=(0, 100),        title="Degree Heating Weeks (DHW)",    units="°C-weeks", min=0,  max=16,
          stops=["#ffffcc", "#fed976", "#fd8d3c", "#e31a1c", "#800026", "#4d0018"]),
-    dict(id="hs",   var="CRW_HOTSPOT",    title="Coral Bleaching HotSpot",       units="°C",       min=0,  max=4,
+    dict(id="hs",   var="CRW_HOTSPOT", valid=(-15, 15),    title="Coral Bleaching HotSpot",       units="°C",       min=0,  max=4,
          stops=["#ffffcc", "#fed976", "#fd8d3c", "#e31a1c", "#800026"]),
-    dict(id="ssta", var="CRW_SSTANOMALY", title="SST Anomaly (SSTA)",            units="°C",       min=-5, max=5,
+    dict(id="ssta", var="CRW_SSTANOMALY", valid=(-15, 15), title="SST Anomaly (SSTA)",            units="°C",       min=-5, max=5,
          stops=["#2166ac", "#67a9cf", "#f7f7f7", "#ef8a62", "#b2182b"]),
 ]
 
@@ -122,7 +122,7 @@ def main():
         try:
             iso = newest_time(base, ds)
             print(f"{base}: newest = {iso}")
-            if os.environ.get("FORCE") != "1" and deployed_date() == iso[:10]:
+            if os.environ.get("FORCE") != "1" and (deployed_date() or "") >= iso[:10]:
                 print("Site already shows this date; nothing to do.")
                 return set_output(False)
             fields = {L["id"]: get_field(base, ds, L["var"], iso, lat0, lat1, lon0, lon1) for L in LAYERS}
@@ -141,6 +141,10 @@ def main():
         valid = np.isfinite(f)
         if valid.sum() < 0.2 * mask.sum():
             sys.exit(f"{L['id']}: only {valid.sum()} valid cells - refusing to publish")
+        lo, hi = L["valid"]
+        if np.mean((f[valid] < lo) | (f[valid] > hi)) > 0.01:
+            sys.exit(f"{L['id']}: values outside {lo}..{hi} - refusing to publish")
+        print(f"{L['id']}: {valid.sum():,} valid cells, min {f[valid].min():.2f}, max {f[valid].max():.2f}, mean {f[valid].mean():.2f}")
         q = np.full(f.shape, NODATA, dtype="<i2")
         q[valid] = np.clip(np.round(f[valid] * SCALE), -30000, 30000)
         with open(os.path.join(OUT, L["id"] + ".bin.gz"), "wb") as fh:

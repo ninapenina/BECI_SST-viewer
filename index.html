@@ -1,151 +1,173 @@
 <!DOCTYPE html>
-<html>
+<html lang="en">
 <head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>SST Explorer</title>
-  <link rel="stylesheet" href="https://js.arcgis.com/4.31/esri/themes/light/main.css" />
-  <script src="https://js.arcgis.com/4.31/"></script>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>North Pacific Sea Surface Temperature - NOAA Coral Reef Watch</title>
+  <link rel="stylesheet" href="vendor/leaflet/leaflet.css">
+  <script src="vendor/leaflet/leaflet.js"></script>
   <style>
-    html, body, #viewDiv { margin: 0; padding: 0; height: 100%; width: 100%; }
-    #panel { width: 300px; max-height: 60vh; background: #fff; display: flex; flex-direction: column; }
-    #tabs { display: flex; border-bottom: 1px solid #ddd; }
-    #tabs button { flex: 1; padding: 10px; border: 0; background: #f4f4f4; cursor: pointer; font-size: 14px; border-bottom: 3px solid transparent; }
-    #tabs button.active { background: #fff; border-bottom-color: #007ac2; font-weight: 600; }
-    #layersDiv, #legendDiv { overflow-y: auto; padding: 4px; }
-    #dateInfo { padding: 8px 12px; border-top: 1px solid #ddd; font-size: 13px; background: #fafafa; }
-    .legendBlock { padding: 8px 12px; }
-    .legendTitle { font-weight: 600; margin-bottom: 6px; font-size: 13px; }
-    .legendRow { display: flex; gap: 8px; }
-    .bar { width: 24px; height: 160px; }
-    .ticks { display: flex; flex-direction: column; justify-content: space-between; font-size: 12px; }
-    .popMeta { color: #555; font-size: 12px; margin-top: 6px; }
+    html, body, #map { margin: 0; height: 100%; width: 100%; font: 14px/1.4 Arial, sans-serif; }
+    .panel { background: #fff; padding: 8px 12px; border-radius: 4px; box-shadow: 0 1px 5px rgba(0,0,0,.4); }
+    .legend .title { font-weight: 600; margin-bottom: 6px; }
+    .legend .row { display: flex; gap: 8px; }
+    .legend .bar { width: 22px; height: 150px; border: 1px solid #999; }
+    .legend .ticks { display: flex; flex-direction: column; justify-content: space-between; font-size: 12px; }
+    .info { font-size: 12px; }
+    #dialogLayer { position: fixed; inset: 0; z-index: 2000; display: flex; align-items: center; justify-content: center; pointer-events: none; }
+    .dialog { pointer-events: auto; position: relative; max-width: min(440px, 88vw); margin: 8px; padding: 18px 40px 18px 18px;
+              background: #fff; border-left: 6px solid #d9822b; border-radius: 4px; box-shadow: 0 4px 16px rgba(0,0,0,.45); font-size: 15px; }
+    .dialog .x { position: absolute; top: 4px; right: 8px; border: 0; background: none; font-size: 24px; line-height: 1; cursor: pointer; color: #555; }
   </style>
 </head>
 <body>
-<div id="viewDiv"></div>
-<div id="err" style="display:none;position:fixed;top:0;left:0;right:0;z-index:10;background:#fdecea;color:#a00;padding:8px 12px;font:14px sans-serif"></div>
-<div id="panel">
-  <div id="tabs"><button id="tabLayers" class="active">Layer</button><button id="tabLegend">Legend</button></div>
-  <div id="layersDiv"></div>
-  <div id="legendDiv" style="display:none"></div>
-  <div id="dateInfo">Loading...</div>
-</div>
+<div id="map"></div>
+<div id="dialogLayer"></div>
 
 <script>
-  function fail(m) { const b = document.getElementById("err"); b.style.display = "block"; b.textContent = m; console.error(m); }
-  window.addEventListener("unhandledrejection", e => fail("Error: " + ((e.reason && e.reason.message) || e.reason)));
-  window.addEventListener("error", e => fail("Error: " + e.message));
-  console.log("SST viewer: script started");
-  const R = 6378137, grids = {};            // grids[id] = Int16Array, loaded when a layer is first shown
-  let meta;
+// ---------------- SETTINGS (edit here) ----------------
+const CENTER = [46.4728981, -179.7642930];   // map centre [latitude, longitude]
+const ZOOM = 3, MIN_ZOOM = 2, MAX_ZOOM = 9;
+const STALE_DAYS = 5;                        // warn when the newest data is older than this many days
+const STALE_MESSAGE = 'Data is out of date. CRW ERDDAP server may be down, or the map repository is unable to communicate with the server. ' +
+                      'Check with <a href="https://coastwatch.noaa.gov" target="_blank" rel="noopener">coastwatch.noaa.gov</a> for updates.';
+const BASEMAP = "https://server.arcgisonline.com/ArcGIS/rest/services/Ocean/World_Ocean_Base/MapServer/tile/{z}/{y}/{x}";
+const LABELS  = "https://server.arcgisonline.com/ArcGIS/rest/services/Ocean/World_Ocean_Reference/MapServer/tile/{z}/{y}/{x}";
+const ATTRIBUTION = "Basemap &copy; Esri, GEBCO, NOAA, National Geographic, DeLorme, HERE, Geonames.org and others | Data: NOAA Coral Reef Watch CoralTemp v3.1";
+// ------------------------------------------------------
 
-  async function loadGrid(id) {
-    if (grids[id]) return grids[id];
-    const res = await fetch(`data/${id}.bin.gz?v=${meta.date}`);
-    if (!res.ok) throw new Error("Could not load " + id);
-    const buf = await new Response(res.body.pipeThrough(new DecompressionStream("gzip"))).arrayBuffer();
-    return (grids[id] = new Int16Array(buf));
+// <helpers> (plain functions, no Leaflet; also used by the test script)
+const mod360 = lon => ((lon % 360) + 360) % 360;
+function hexRgb(h) { return [1, 3, 5].map(i => parseInt(h.slice(i, i + 2), 16)); }
+function makeLut(cfg) {                       // 256 colours (packed ABGR) from the layer's colour stops
+  const lut = new Uint32Array(256), s = cfg.stops;
+  for (let k = 0; k < 256; k++) {
+    const x = k / 255 * (s.length - 1), i = Math.min(Math.floor(x), s.length - 2), f = x - i;
+    const a = hexRgb(s[i]), b = hexRgb(s[i + 1]), c = a.map((v, n) => Math.round(v + (b[n] - v) * f));
+    lut[k] = (255 << 24) | (c[2] << 16) | (c[1] << 8) | c[0];
   }
-  const hex = h => [1, 3, 5].map(i => parseInt(h.slice(i, i + 2), 16));
-  function colorAt(stops, t) {               // t in 0..1 -> [r,g,b]
-    const x = Math.min(Math.max(t, 0), 1) * (stops.length - 1), i = Math.min(Math.floor(x), stops.length - 2), f = x - i;
-    const a = hex(stops[i]), b = hex(stops[i + 1]);
-    return a.map((v, k) => Math.round(v + (b[k] - v) * f));
+  return lut;
+}
+function cellIndex(meta, lon, lat) {          // index into the grid for a lon/lat, or -1 if outside it
+  const c = Math.floor((mod360(lon) - meta.lon0) / meta.step), r = Math.floor((meta.lat_top - lat) / meta.step);
+  return (c < 0 || c >= meta.cols || r < 0 || r >= meta.rows) ? -1 : r * meta.cols + c;
+}
+function paintTile(meta, cfg, grid, lut, x, y, z, out) {   // fills out (Uint32Array, 256*256) for one map tile
+  const n = 256 * Math.pow(2, z), cols = new Int32Array(256), rows = new Int32Array(256), span = cfg.max - cfg.min;
+  for (let i = 0; i < 256; i++) cols[i] = Math.floor((mod360((x * 256 + i + 0.5) / n * 360 - 180) - meta.lon0) / meta.step);
+  for (let j = 0; j < 256; j++) {
+    const lat = Math.atan(Math.sinh(Math.PI * (1 - 2 * (y * 256 + j + 0.5) / n))) * 180 / Math.PI;
+    rows[j] = Math.floor((meta.lat_top - lat) / meta.step);
   }
-  // grid cell for a lon/lat (degrees), or -1 if outside the grid
-  function cellIndex(lon, lat) {
-    const c = Math.floor((((lon % 360) + 360) % 360 - meta.lon0) / meta.step), r = Math.floor((meta.lat_top - lat) / meta.step);
-    return (c < 0 || c >= meta.cols || r < 0 || r >= meta.rows) ? -1 : r * meta.cols + c;
+  for (let j = 0; j < 256; j++) {
+    const r = rows[j]; if (r < 0 || r >= meta.rows) continue;
+    for (let i = 0; i < 256; i++) {
+      const c = cols[i]; if (c < 0 || c >= meta.cols) continue;
+      const v = grid[r * meta.cols + c]; if (v === meta.nodata) continue;
+      out[j * 256 + i] = lut[Math.min(255, Math.max(0, Math.round((v / meta.scale - cfg.min) / span * 255)))];
+    }
   }
+}
+// </helpers>
 
-  require(["esri/Map", "esri/views/MapView", "esri/layers/BaseDynamicLayer", "esri/layers/GroupLayer",
-           "esri/widgets/LayerList", "esri/widgets/Expand"],
-  async function (Map, MapView, BaseDynamicLayer, GroupLayer, LayerList, Expand) {
-    try { meta = await (await fetch("data/meta.json?t=" + Date.now())).json(); }
-    catch (e) { fail("Could not load data/meta.json (" + e + ")"); return; }
-    console.log("SST viewer: data date", meta.date);
+function showDialog(html) {                   // centred message box with a close (x) button; does not block the map
+  const d = document.createElement("div"); d.className = "dialog";
+  d.innerHTML = '<button class="x" aria-label="Close">&times;</button><div>' + html + '</div>';
+  d.querySelector(".x").onclick = () => d.remove();
+  document.getElementById("dialogLayer").appendChild(d);
+}
 
-    // A layer that paints the stored grid for whatever part of the map is in view
-    const GridLayer = BaseDynamicLayer.createSubclass({
-      properties: { cfg: {}, lut: {}, grid: {} },
-      fetchImage(extent, width, height) {
-        const canvas = document.createElement("canvas"); canvas.width = width; canvas.height = height;
-        if (!this.grid) return Promise.resolve(canvas);
-        const img = new ImageData(width, height), px = new Uint32Array(img.data.buffer), g = this.grid, lut = this.lut;
-        const cols = new Int32Array(width), rows = new Int32Array(height);
-        for (let i = 0; i < width; i++) {
-          const lon = (extent.xmin + (i + 0.5) * (extent.xmax - extent.xmin) / width) / R * 180 / Math.PI;
-          cols[i] = Math.floor((((lon % 360) + 360) % 360 - meta.lon0) / meta.step);
-        }
-        for (let j = 0; j < height; j++) {
-          const y = extent.ymax - (j + 0.5) * (extent.ymax - extent.ymin) / height;
-          rows[j] = Math.floor((meta.lat_top - (2 * Math.atan(Math.exp(y / R)) - Math.PI / 2) * 180 / Math.PI) / meta.step);
-        }
-        const span = this.cfg.max - this.cfg.min;
-        for (let j = 0; j < height; j++) {
-          const r = rows[j]; if (r < 0 || r >= meta.rows) continue;
-          for (let i = 0; i < width; i++) {
-            const c = cols[i]; if (c < 0 || c >= meta.cols) continue;
-            const v = g[r * meta.cols + c]; if (v === meta.nodata) continue;
-            px[j * width + i] = lut[Math.min(255, Math.max(0, Math.round((v / meta.scale - this.cfg.min) / span * 255)))];
-          }
-        }
-        canvas.getContext("2d").putImageData(img, 0, 0);
-        return Promise.resolve(canvas);
+(function () {
+  if (typeof L === "undefined") { showDialog("The map library could not be loaded."); return; }
+  if (typeof DecompressionStream === "undefined") { showDialog("This browser is too old to show the map data. Please update it."); return; }
+
+  const map = L.map("map", { center: CENTER, zoom: ZOOM, minZoom: MIN_ZOOM, maxZoom: MAX_ZOOM, worldCopyJump: true });
+  L.tileLayer(BASEMAP, { zIndex: 1, maxNativeZoom: 10, maxZoom: MAX_ZOOM, attribution: ATTRIBUTION }).addTo(map);
+
+  fetch("data/meta.json?t=" + Date.now(), { cache: "no-store" })
+    .then(r => { if (!r.ok) throw new Error("HTTP " + r.status); return r.json(); })
+    .then(start)
+    .catch(e => showDialog("The map data could not be loaded (" + e.message + "). Please try again later."));
+
+  function start(meta) {
+    const grids = {};
+    function loadGrid(id) {                   // each layer's grid is downloaded once, when first needed
+      if (!grids[id]) {
+        grids[id] = fetch("data/" + id + ".bin.gz?v=" + encodeURIComponent(meta.generated))
+          .then(r => { if (!r.ok) throw new Error("HTTP " + r.status); return new Response(r.body.pipeThrough(new DecompressionStream("gzip"))).arrayBuffer(); })
+          .then(b => new Int16Array(b))
+          .catch(e => { delete grids[id]; throw e; });
+      }
+      return grids[id];
+    }
+
+    const GridLayer = L.GridLayer.extend({
+      initialize: function (cfg, options) { L.GridLayer.prototype.initialize.call(this, options); this.cfg = cfg; this.grid = null; this.lut = makeLut(cfg); },
+      createTile: function (c) {
+        const tile = document.createElement("canvas"); tile.width = tile.height = 256;
+        if (!this.grid) return tile;
+        const ctx = tile.getContext("2d"), img = ctx.createImageData(256, 256);
+        paintTile(meta, this.cfg, this.grid, this.lut, c.x, c.y, c.z, new Uint32Array(img.data.buffer));
+        ctx.putImageData(img, 0, 0);
+        return tile;
       }
     });
 
-    const layers = meta.layers.map((cfg, n) => {
-      const lut = new Uint32Array(256);
-      for (let k = 0; k < 256; k++) { const [r, g, b] = colorAt(cfg.stops, k / 255); lut[k] = (255 << 24) | (b << 16) | (g << 8) | r; }
-      const layer = new GridLayer({ title: cfg.title, opacity: 0.85, visible: n === 0, cfg, lut });
-      layer.show = async () => { layer.grid = await loadGrid(cfg.id); layer.refresh(); };
-      layer.watch("visible", v => { if (v) layer.show().catch(console.error); });
-      return layer;
-    });
-
-    const group = new GroupLayer({ title: "Coral Reef Watch layers", visibilityMode: "exclusive", layers: [...layers].reverse() });
-    const view = new MapView({ container: "viewDiv", map: new Map({ basemap: "oceans", layers: [group] }), center: [-170, 50], zoom: 3 });
-    new LayerList({ container: "layersDiv", view, listItemCreatedFunction: e => { if (e.item.layer === group) e.item.open = true; } });
-    layers[0].show().catch(console.error);
-
-    // legends (colour ramp built from the same colour stops the layers use)
-    const legendDiv = document.getElementById("legendDiv"), blocks = {};
+    const layers = {}, baseLayers = {};
     meta.layers.forEach(cfg => {
+      layers[cfg.id] = new GridLayer(cfg, { zIndex: 5, opacity: 0.85, maxZoom: MAX_ZOOM });
+      baseLayers[cfg.title] = layers[cfg.id];   // "base layers" are mutually exclusive, giving one-at-a-time selection
+    });
+    let active = layers[meta.layers[0].id];
+
+    function ensure(layer) {
+      loadGrid(layer.cfg.id).then(g => { layer.grid = g; layer.redraw(); })
+        .catch(e => showDialog("The " + layer.cfg.title + " data could not be loaded (" + e.message + ")."));
+    }
+
+    active.addTo(map); ensure(active);
+    L.tileLayer(LABELS, { zIndex: 10, maxNativeZoom: 10, maxZoom: MAX_ZOOM }).addTo(map);
+    L.control.layers(baseLayers, null, { collapsed: false, position: "topright" }).addTo(map);
+
+    // legend (bottom right) follows the selected layer
+    const legend = L.control({ position: "bottomright" });
+    legend.onAdd = function () { this._d = L.DomUtil.create("div", "panel legend"); L.DomEvent.disableClickPropagation(this._d); return this._d; };
+    legend.update = function (cfg) {
       const ticks = [0, 1, 2, 3, 4].map(i => +(cfg.max - i * (cfg.max - cfg.min) / 4).toFixed(1));
-      const d = document.createElement("div"); d.className = "legendBlock";
-      d.innerHTML = `<div class="legendTitle">${cfg.title} (${cfg.units})</div><div class="legendRow">
-        <div class="bar" style="background:linear-gradient(to top,${cfg.stops.join(",")})"></div>
-        <div class="ticks">${ticks.map(t => `<span>${t}</span>`).join("")}</div></div>`;
-      legendDiv.appendChild(d); blocks[cfg.id] = d;
-    });
-    const sync = () => layers.forEach(l => { blocks[l.cfg.id].style.display = group.visible && l.visible ? "block" : "none"; });
-    layers.forEach(l => l.watch("visible", sync)); group.watch("visible", sync); sync();
-    const when = new Date(meta.date + "T12:00:00Z").toUTCString().slice(0, 16);
-    document.getElementById("dateInfo").textContent = `Data date: ${when}`;
-
-    view.ui.add(new Expand({ view, content: document.getElementById("panel"), expandIcon: "layers", expanded: true }), "top-right");
-    const show = on => {
-      document.getElementById("layersDiv").style.display = on ? "block" : "none"; legendDiv.style.display = on ? "none" : "block";
-      document.getElementById("tabLayers").classList.toggle("active", on); document.getElementById("tabLegend").classList.toggle("active", !on);
+      this._d.innerHTML = '<div class="title">' + cfg.title + ' (' + cfg.units + ')</div><div class="row">' +
+        '<div class="bar" style="background:linear-gradient(to top,' + cfg.stops.join(",") + ')"></div>' +
+        '<div class="ticks">' + ticks.map(t => "<span>" + t + "</span>").join("") + "</div></div>";
     };
-    document.getElementById("tabLayers").onclick = () => show(true);
-    document.getElementById("tabLegend").onclick = () => show(false);
+    legend.addTo(map); legend.update(active.cfg);
 
-    // click: read the value straight from the same grid the map is drawn from
-    view.on("click", async event => {
-      const l = layers.find(x => group.visible && x.visible); if (!l) return;
-      const lat = event.mapPoint.latitude, lon = event.mapPoint.longitude;
-      const g = await loadGrid(l.cfg.id), idx = cellIndex(lon, lat), v = idx < 0 ? meta.nodata : g[idx];
-      const body = v === meta.nodata ? "No data here (land, ice, or outside the study area)."
-        : `<b>${(v / meta.scale).toFixed(2)} ${l.cfg.units}</b>`;
-      const cLat = idx < 0 ? lat : meta.lat_top - (Math.floor(idx / meta.cols) + 0.5) * meta.step;
-      let cLon = idx < 0 ? lon : meta.lon0 + ((idx % meta.cols) + 0.5) * meta.step; cLon = ((cLon + 180) % 360 + 360) % 360 - 180;
-      view.openPopup({ title: l.cfg.title, location: event.mapPoint,
-        content: `${body}<div class="popMeta">Lat: ${cLat.toFixed(3)}° &nbsp; Lon: ${cLon.toFixed(3)}°<br>Data date: ${when}</div>` });
+    const when = new Date(meta.date + "T12:00:00Z").toUTCString().slice(0, 16);
+    const info = L.control({ position: "bottomleft" });
+    info.onAdd = function () { const d = L.DomUtil.create("div", "panel info"); d.innerHTML = "Data date: <b>" + when + "</b>"; return d; };
+    info.addTo(map);
+
+    map.on("baselayerchange", e => { active = e.layer; legend.update(active.cfg); if (!active.grid) ensure(active); });
+
+    map.on("click", e => {                    // popup: value from the same grid the map is drawn from
+      const g = active.grid, cfg = active.cfg;
+      let html;
+      if (!g) html = "Still loading this layer...";
+      else {
+        const idx = cellIndex(meta, e.latlng.lng, e.latlng.lat), v = idx < 0 ? meta.nodata : g[idx];
+        if (v === meta.nodata) html = "No data here (land, ice, or outside the study area).";
+        else {
+          const lat = meta.lat_top - (Math.floor(idx / meta.cols) + 0.5) * meta.step;
+          let lon = meta.lon0 + ((idx % meta.cols) + 0.5) * meta.step; lon = mod360(lon + 180) - 180;
+          html = "<b>" + cfg.title + "</b><br>" + (v / meta.scale).toFixed(2) + " " + cfg.units +
+                 '<br><span style="color:#555">Lat ' + lat.toFixed(3) + "&deg; &nbsp; Lon " + lon.toFixed(3) + "&deg;<br>Data date: " + when + "</span>";
+        }
+      }
+      L.popup().setLatLng(e.latlng).setContent(html).openOn(map);
     });
-  });
+
+    const ageDays = (Date.now() - Date.parse(meta.date + "T12:00:00Z")) / 864e5;
+    if (ageDays > STALE_DAYS || /teststale/.test(location.search)) showDialog(STALE_MESSAGE);   // add ?teststale to the URL to preview
+  }
+})();
 </script>
 </body>
 </html>
