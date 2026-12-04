@@ -2,9 +2,8 @@
 
 This repository publishes an interactive web map of the North Pacific showing ocean conditions, namely Sea Surface Temperatures (SST), with data sourced from NOAA's Coral Reef Watch (CRW) program.
 
-- **Click anywhere on the data** to get the value, the latitude/longitude of that pixel, and the data date.
-- **Self-updating:** each day the newest data is downloaded, clipped to the North Pacific, and replaces the previously published copy so that nothing accumulates in the repository.
-- **Failure-tolerant:** the map only reads files stored in this repository's own website, never NOAA or PacIOOS directly. If a data server is down, the job stops and the map keeps showing the last successfully downloaded datasets.
+- **Map Interactions:** Click anywhere on the data to get the value, the latitude/longitude of that pixel, and the data date.
+- **Self-updating:** each day the newest data is downloaded, clipped to the North Pacific, and replaces the previously published copy so that nothing accumulates in the repository. 
 - **Out-of-date warning:** if the newest data is more than 5 days old, a warning message will appear to the user.
 
 Live page: `https://ninapenina.github.io/BECI_SST-viewer/`
