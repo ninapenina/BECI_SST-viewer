@@ -5,7 +5,7 @@ on:
     - cron: "30 3 * * *"
   push:                             # republish when the page, script, library or study area changes
     branches: [main]
-    paths: [index.html, build_data.py, NPac_MarineExtent.geojson, "vendor/**"]
+    paths: [index.html, build_data.py, SSTviewer_Extent.geojson, "vendor/**"]
   workflow_dispatch:                # the "Run workflow" button
     inputs:
       force:
