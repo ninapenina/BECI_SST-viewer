@@ -5,7 +5,7 @@ on:
     - cron: "30 3 * * *"
   push:                             # republish when the page, script, library or study area changes
     branches: [main]
-    paths: [index.html, build_data.py, SSTviewer_Extent.geojson, "vendor/**"]
+    paths: [index.html, build_data.py, "vendor/**"]
   workflow_dispatch:                # the "Run workflow" button
     inputs:
       force:
@@ -30,7 +30,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with: { python-version: "3.12" }
-      - run: pip install numpy netCDF4 pillow
+      - run: pip install numpy netCDF4
       - id: build                   # downloads the newest data; publishes nothing if it fails or the date is unchanged
         run: python build_data.py
         env:
