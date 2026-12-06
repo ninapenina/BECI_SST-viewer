@@ -1,18 +1,18 @@
 """Daily Coral Reef Watch build (runs inside GitHub Actions, never in the browser).
-Fetches the newest day from ERDDAP (PacIOOS first, NOAA CoastWatch as backup), crops and masks it to the
-North Pacific polygon, and writes compact grids that the web page reads. Nothing here runs in the browser."""
-import gzip, json, math, os, sys, tempfile, time, urllib.request, datetime as dt
+Fetches the newest day from ERDDAP (PacIOOS first, NOAA CoastWatch as backup), cuts it to the box set below,
+and writes compact grids that the web page reads."""
+import gzip, json, os, sys, tempfile, time, urllib.request, datetime as dt
 import numpy as np
 from netCDF4 import Dataset
-from PIL import Image, ImageDraw
 
 SERVERS = [("https://pae-paha.pacioos.hawaii.edu/erddap", "dhw_5km"),
            ("https://coastwatch.pfeg.noaa.gov/erddap", "NOAA_DHW")]
-GEOJSON = os.environ.get("GEOJSON", "SSTviewer_Extent.geojson")
 OUT = os.environ.get("OUT", "site/data")
 SITE_URL = os.environ.get("SITE_URL", "")
-STEP, SCALE, NODATA, MASK_BUFFER = 0.05, 100, -32768, 0   # MASK_BUFFER: extra cells kept around the polygon (0 = exact polygon)
-LAT_MIN, LAT_MAX = 12, 70       # latitude range (degrees north) requested from ERDDAP; longitudes come from the polygon
+STEP, SCALE, NODATA = 0.05, 100, -32768
+# Study area: a simple box. Longitudes run east from LON_WEST across the dateline to LON_EAST (negative = degrees west).
+LAT_MIN, LAT_MAX = 12, 70          # degrees north
+LON_WEST, LON_EAST = 111.0, -105.0  # 111.00 E eastward across 180 to 105.00 W (the grid cells inside, 179.975 E / -179.975 W, are the data's own edge cells)
 
 LAYERS = [
     dict(id="sst",  var="CRW_SST", valid=(-3, 45),        title="Sea Surface Temperature (SST)", units="°C",       min=-2, max=34,
@@ -40,38 +40,6 @@ def http(url, timeout=240, tries=3):
 def newest_time(base, ds):
     j = json.load(http(f"{base}/griddap/{ds}.json?time%5B(last)%5D"))
     return j["table"]["rows"][0][0]
-
-
-def polygons(path):
-    g = json.load(open(path))
-    for f in (g["features"] if g["type"] == "FeatureCollection" else [g]):
-        geom = f["geometry"]
-        yield from ([geom["coordinates"]] if geom["type"] == "Polygon" else geom["coordinates"])
-
-
-def grid_bounds(path):
-    lons, lats = [], []
-    for poly in polygons(path):
-        for ring in poly:
-            for x, y in ring:
-                lons.append(x % 360); lats.append(y)
-    r = lambda v, f: round(f(v / STEP) * STEP, 3)
-    return r(min(lons), math.floor), r(max(lons), math.ceil), r(min(lats), math.floor), r(max(lats), math.ceil)
-
-
-def build_mask(path, lon0, lat1, cols, rows):
-    img = Image.new("L", (cols, rows), 0)
-    d = ImageDraw.Draw(img)
-    px = lambda ring: [(((x % 360) - lon0) / STEP, (lat1 - y) / STEP) for x, y in ring]
-    for poly in polygons(path):
-        d.polygon(px(poly[0]), fill=255)
-        for hole in poly[1:]:
-            d.polygon(px(hole), fill=0)
-    m = np.array(img) > 0
-    for _ in range(MASK_BUFFER):           # optional growth of the mask by N cells
-        p = np.pad(m, 1)
-        m = m | p[:-2, 1:-1] | p[2:, 1:-1] | p[1:-1, :-2] | p[1:-1, 2:]
-    return m
 
 
 def get_field(base, ds, var, iso, lat0, lat1, lon0, lon1):
@@ -113,12 +81,11 @@ def set_output(changed):
 
 
 def main():
-    lon0, lon1, poly_lat0, poly_lat1 = grid_bounds(GEOJSON)
+    lon0, lon1 = LON_WEST % 360, LON_EAST % 360          # 111.0 and 255.0 on a 0-360 scale
     lat0, lat1 = LAT_MIN, LAT_MAX
+    for v in (lon0, lon1, lat0, lat1):
+        assert abs(v / STEP - round(v / STEP)) < 1e-6, "limits must be multiples of 0.05"
     cols, rows = round((lon1 - lon0) / STEP), round((lat1 - lat0) / STEP)
-    mask = build_mask(GEOJSON, lon0, lat1, cols, rows)
-    row_lat = lat1 - (np.arange(rows) + 0.5) * STEP
-    mask[(row_lat < poly_lat0) | (row_lat > poly_lat1), :] = True    # rows beyond the polygon's latitude range are not clipped
     print(f"Grid {cols} x {rows}, lon {lon0}-{lon1} (0-360), lat {lat0}-{lat1}")
 
     fields, err = None, None
@@ -141,9 +108,9 @@ def main():
 
     os.makedirs(OUT, exist_ok=True)
     for L in LAYERS:
-        f = np.where(mask, fields[L["id"]], np.nan)
+        f = fields[L["id"]]
         valid = np.isfinite(f)
-        if valid.sum() < 0.2 * mask.sum():
+        if valid.sum() < 0.2 * f.size:
             sys.exit(f"{L['id']}: only {valid.sum()} valid cells - refusing to publish")
         lo, hi = L["valid"]
         if np.mean((f[valid] < lo) | (f[valid] > hi)) > 0.01:

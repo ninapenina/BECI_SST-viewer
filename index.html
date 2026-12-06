@@ -21,7 +21,6 @@
     .fold { width: 32px; border: 0; background: #f4f4f4; font-size: 18px; line-height: 1; cursor: pointer; }
     .nest .body { padding: 8px 12px; max-height: 60vh; overflow: auto; }
     .opt { display: block; padding: 4px 0; cursor: pointer; }
-    .note { margin-top: 8px; font-size: 11px; color: #666; }
     #dialogLayer { position: fixed; inset: 0; z-index: 2000; display: flex; align-items: center; justify-content: center; pointer-events: none; }
     .dialog { pointer-events: auto; position: relative; max-width: min(440px, 88vw); margin: 8px; padding: 18px 40px 18px 18px;
               background: #fff; border-left: 6px solid #d9822b; border-radius: 4px; box-shadow: 0 4px 16px rgba(0,0,0,.45); font-size: 15px; }
@@ -142,8 +141,7 @@ function showDialog(html) {                   // centred message box with a clos
       const label = (t, i) => i === 0 ? "&ge; " + t : (i === 4 && cfg.clip_low !== false ? "&le; " + t : String(t));
       return '<div class="title">' + cfg.title + ' (' + cfg.units + ')</div><div class="row">' +
         '<div class="bar" style="background:linear-gradient(to top,' + cfg.stops.join(",") + ')"></div>' +
-        '<div class="ticks">' + ticks.map((t, i) => "<span>" + label(t, i) + "</span>").join("") + "</div></div>" +
-        '<div class="note">&ge; and &le; mark the ends of the scale: values beyond them are shown in the end colour.</div>';
+        '<div class="ticks">' + ticks.map((t, i) => "<span>" + label(t, i) + "</span>").join("") + "</div></div>";
     }
     const panel = L.control({ position: "topright" });
     panel.onAdd = function () {
