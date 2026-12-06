@@ -8,15 +8,16 @@ from PIL import Image, ImageDraw
 
 SERVERS = [("https://pae-paha.pacioos.hawaii.edu/erddap", "dhw_5km"),
            ("https://coastwatch.pfeg.noaa.gov/erddap", "NOAA_DHW")]
-GEOJSON = os.environ.get("GEOJSON", "NPac_MarineExtent.geojson")
+GEOJSON = os.environ.get("GEOJSON", "SSTviewer_Extent.geojson")
 OUT = os.environ.get("OUT", "site/data")
 SITE_URL = os.environ.get("SITE_URL", "")
-STEP, SCALE, NODATA, MASK_BUFFER = 0.05, 100, -32768, 1
+STEP, SCALE, NODATA, MASK_BUFFER = 0.05, 100, -32768, 0   # MASK_BUFFER: extra cells kept around the polygon (0 = exact polygon)
+LAT_MIN, LAT_MAX = 12, 70       # latitude range (degrees north) requested from ERDDAP; longitudes come from the polygon
 
 LAYERS = [
     dict(id="sst",  var="CRW_SST", valid=(-3, 45),        title="Sea Surface Temperature (SST)", units="°C",       min=-2, max=34,
          stops=["#30123b", "#4662d7", "#36aaf9", "#1ae4b6", "#72fe5e", "#c7ef34", "#faba39", "#f66b19", "#ca2a04", "#7a0403"]),
-    dict(id="dhw",  var="CRW_DHW", valid=(0, 100),        title="Degree Heating Weeks (DHW)",    units="°C-weeks", min=0,  max=16,
+    dict(id="dhw",  var="CRW_DHW", valid=(0, 100), clip_low=False,        title="Degree Heating Weeks (DHW)",    units="°C-weeks", min=0,  max=16,
          stops=["#ffffcc", "#fed976", "#fd8d3c", "#e31a1c", "#800026", "#4d0018"]),
     dict(id="hs",   var="CRW_HOTSPOT", valid=(-15, 15),    title="Coral Bleaching HotSpot",       units="°C",       min=0,  max=4,
          stops=["#ffffcc", "#fed976", "#fd8d3c", "#e31a1c", "#800026"]),
@@ -67,7 +68,7 @@ def build_mask(path, lon0, lat1, cols, rows):
         for hole in poly[1:]:
             d.polygon(px(hole), fill=0)
     m = np.array(img) > 0
-    for _ in range(MASK_BUFFER):           # grow by one cell so coastal pixels are not clipped
+    for _ in range(MASK_BUFFER):           # optional growth of the mask by N cells
         p = np.pad(m, 1)
         m = m | p[:-2, 1:-1] | p[2:, 1:-1] | p[1:-1, :-2] | p[1:-1, 2:]
     return m
@@ -112,9 +113,12 @@ def set_output(changed):
 
 
 def main():
-    lon0, lon1, lat0, lat1 = grid_bounds(GEOJSON)
+    lon0, lon1, poly_lat0, poly_lat1 = grid_bounds(GEOJSON)
+    lat0, lat1 = LAT_MIN, LAT_MAX
     cols, rows = round((lon1 - lon0) / STEP), round((lat1 - lat0) / STEP)
     mask = build_mask(GEOJSON, lon0, lat1, cols, rows)
+    row_lat = lat1 - (np.arange(rows) + 0.5) * STEP
+    mask[(row_lat < poly_lat0) | (row_lat > poly_lat1), :] = True    # rows beyond the polygon's latitude range are not clipped
     print(f"Grid {cols} x {rows}, lon {lon0}-{lon1} (0-360), lat {lat0}-{lat1}")
 
     fields, err = None, None
@@ -151,7 +155,7 @@ def main():
             fh.write(gzip.compress(q.tobytes(), 9))
     meta = dict(date=iso[:10], time=iso, source=source, generated=dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
                 lon0=lon0, lat_top=lat1, step=STEP, cols=cols, rows=rows, scale=SCALE, nodata=NODATA,
-                layers=[{k: L[k] for k in ("id", "title", "units", "min", "max", "stops")} for L in LAYERS])
+                layers=[dict({k: L[k] for k in ("id", "title", "units", "min", "max", "stops")}, clip_low=L.get("clip_low", True)) for L in LAYERS])
     json.dump(meta, open(os.path.join(OUT, "meta.json"), "w"), indent=1)
     print("Wrote", OUT, "for", iso[:10])
     set_output(True)

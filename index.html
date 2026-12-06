@@ -14,6 +14,14 @@
     .legend .bar { width: 22px; height: 150px; border: 1px solid #999; }
     .legend .ticks { display: flex; flex-direction: column; justify-content: space-between; font-size: 12px; }
     .info { font-size: 12px; }
+    .nest { padding: 0; width: 250px; }
+    .tabs { display: flex; border-bottom: 1px solid #ddd; }
+    .tab { flex: 1; padding: 9px 4px; border: 0; border-bottom: 3px solid transparent; background: #f4f4f4; font: inherit; cursor: pointer; }
+    .tab.on { background: #fff; border-bottom-color: #007ac2; font-weight: 600; }
+    .fold { width: 32px; border: 0; background: #f4f4f4; font-size: 18px; line-height: 1; cursor: pointer; }
+    .nest .body { padding: 8px 12px; max-height: 60vh; overflow: auto; }
+    .opt { display: block; padding: 4px 0; cursor: pointer; }
+    .note { margin-top: 8px; font-size: 11px; color: #666; }
     #dialogLayer { position: fixed; inset: 0; z-index: 2000; display: flex; align-items: center; justify-content: center; pointer-events: none; }
     .dialog { pointer-events: auto; position: relative; max-width: min(440px, 88vw); margin: 8px; padding: 18px 40px 18px 18px;
               background: #fff; border-left: 6px solid #d9822b; border-radius: 4px; box-shadow: 0 4px 16px rgba(0,0,0,.45); font-size: 15px; }
@@ -28,6 +36,7 @@
 // ---------------- SETTINGS (edit here) ----------------
 const CENTER = [46.4728981, -179.7642930];   // map centre [latitude, longitude]
 const ZOOM = 3, MIN_ZOOM = 2, MAX_ZOOM = 9;
+const OPACITY = 0.92;                        // data layer opacity (0-1)
 const STALE_DAYS = 5;                        // warn when the newest data is older than this many days
 const STALE_MESSAGE = 'Data is out of date. CRW ERDDAP server may be down, or the map repository is unable to communicate with the server. ' +
                       'Check with <a href="https://coastwatch.noaa.gov" target="_blank" rel="noopener">coastwatch.noaa.gov</a> for updates.';
@@ -113,10 +122,9 @@ function showDialog(html) {                   // centred message box with a clos
       }
     });
 
-    const layers = {}, baseLayers = {};
+    const layers = {};
     meta.layers.forEach(cfg => {
-      layers[cfg.id] = new GridLayer(cfg, { zIndex: 5, opacity: 0.85, maxZoom: MAX_ZOOM });
-      baseLayers[cfg.title] = layers[cfg.id];   // "base layers" are mutually exclusive, giving one-at-a-time selection
+      layers[cfg.id] = new GridLayer(cfg, { zIndex: 5, opacity: OPACITY, maxZoom: MAX_ZOOM });
     });
     let active = layers[meta.layers[0].id];
 
@@ -127,25 +135,54 @@ function showDialog(html) {                   // centred message box with a clos
 
     active.addTo(map); ensure(active);
     L.tileLayer(LABELS, { zIndex: 10, maxNativeZoom: 10, maxZoom: MAX_ZOOM }).addTo(map);
-    L.control.layers(baseLayers, null, { collapsed: false, position: "topright" }).addTo(map);
 
-    // legend (bottom right) follows the selected layer
-    const legend = L.control({ position: "bottomright" });
-    legend.onAdd = function () { this._d = L.DomUtil.create("div", "panel legend"); L.DomEvent.disableClickPropagation(this._d); return this._d; };
-    legend.update = function (cfg) {
+    // one panel (top right) holding the layer chooser and the legend as two tabs
+    function legendHtml(cfg) {
       const ticks = [0, 1, 2, 3, 4].map(i => +(cfg.max - i * (cfg.max - cfg.min) / 4).toFixed(1));
-      this._d.innerHTML = '<div class="title">' + cfg.title + ' (' + cfg.units + ')</div><div class="row">' +
+      const label = (t, i) => i === 0 ? "&ge; " + t : (i === 4 && cfg.clip_low !== false ? "&le; " + t : String(t));
+      return '<div class="title">' + cfg.title + ' (' + cfg.units + ')</div><div class="row">' +
         '<div class="bar" style="background:linear-gradient(to top,' + cfg.stops.join(",") + ')"></div>' +
-        '<div class="ticks">' + ticks.map(t => "<span>" + t + "</span>").join("") + "</div></div>";
+        '<div class="ticks">' + ticks.map((t, i) => "<span>" + label(t, i) + "</span>").join("") + "</div></div>" +
+        '<div class="note">&ge; and &le; mark the ends of the scale: values beyond them are shown in the end colour.</div>';
+    }
+    const panel = L.control({ position: "topright" });
+    panel.onAdd = function () {
+      const d = L.DomUtil.create("div", "panel nest");
+      L.DomEvent.disableClickPropagation(d); L.DomEvent.disableScrollPropagation(d);
+      d.innerHTML = '<div class="tabs"><button class="tab on" data-tab="layers">Layer</button>' +
+        '<button class="tab" data-tab="legend">Legend</button><button class="fold" title="Collapse or expand">&minus;</button></div>' +
+        '<div class="body"><div data-pane="layers"></div><div class="legend" data-pane="legend" style="display:none"></div></div>';
+      const layersPane = d.querySelector('[data-pane="layers"]'), legendPane = d.querySelector('[data-pane="legend"]');
+      meta.layers.forEach(cfg => {
+        const lab = document.createElement("label"); lab.className = "opt";
+        lab.innerHTML = '<input type="radio" name="sstlayer" value="' + cfg.id + '"' + (cfg.id === active.cfg.id ? " checked" : "") + "> " + cfg.title;
+        layersPane.appendChild(lab);
+      });
+      legendPane.innerHTML = legendHtml(active.cfg);
+      layersPane.addEventListener("change", e => { if (e.target.name === "sstlayer") select(e.target.value); });
+      d.querySelectorAll(".tab").forEach(btn => btn.onclick = () => {
+        d.querySelectorAll(".tab").forEach(x => x.classList.toggle("on", x === btn));
+        layersPane.style.display = btn.dataset.tab === "layers" ? "block" : "none";
+        legendPane.style.display = btn.dataset.tab === "legend" ? "block" : "none";
+      });
+      const body = d.querySelector(".body"), fold = d.querySelector(".fold");
+      fold.onclick = () => { const hide = body.style.display !== "none"; body.style.display = hide ? "none" : "block"; fold.innerHTML = hide ? "+" : "&minus;"; };
+      panel.legendPane = legendPane;
+      return d;
     };
-    legend.addTo(map); legend.update(active.cfg);
+    panel.addTo(map);
+    function select(id) {                     // one layer at a time: switching removes the previous layer
+      const next = layers[id]; if (!next || next === active) return;
+      map.removeLayer(active); active = next; map.addLayer(active);
+      if (!active.grid) ensure(active);
+      panel.legendPane.innerHTML = legendHtml(active.cfg);
+    }
 
     const when = new Date(meta.date + "T12:00:00Z").toUTCString().slice(0, 16);
     const info = L.control({ position: "bottomleft" });
     info.onAdd = function () { const d = L.DomUtil.create("div", "panel info"); d.innerHTML = "Data date: <b>" + when + "</b>"; return d; };
     info.addTo(map);
 
-    map.on("baselayerchange", e => { active = e.layer; legend.update(active.cfg); if (!active.grid) ensure(active); });
 
     map.on("click", e => {                    // popup: value from the same grid the map is drawn from
       const g = active.grid, cfg = active.cfg;
